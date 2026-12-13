@@ -152,7 +152,8 @@ _gaussianElimination(a: List<Float64List>, b: Float64List) -> Float64List?:
   m = List<Float64List>.generate(n, (i: int) -> Float64List.fromList(a[i]))
   rhs = Float64List.fromList(b)
 
-  for col in 0..<n:
+  var col: int = 0
+  while col < n:
     var pivotRow: int = col
     var maxAbs: double = m[col][col].abs()
     var r: int = col + 1
@@ -185,6 +186,7 @@ _gaussianElimination(a: List<Float64List>, b: Float64List) -> Float64List?:
           k += 1
         rhs[row] = rhs[row] - factor * rhs[col]
       row += 1
+    col += 1
 
   x = Float64List(n)
   var backRow: int = n - 1
@@ -204,7 +206,7 @@ _gaussianElimination(a: List<Float64List>, b: Float64List) -> Float64List?:
 class CircuitSolver:
   init()
 
-  solveDc(doc: CircuitDocument) -> CircuitDcResult:
+  solveDc(doc: CircuitDocument, buildSteps: bool = true) -> CircuitDcResult:
     comps = doc.components
     if comps.isEmpty:
       return CircuitDcResult(
@@ -221,10 +223,11 @@ class CircuitSolver:
       )
 
     topo = _buildTopology(doc)
+    closedLoopIds = _findClosedLoopComponents(topo, comps, isTransient: false)
     diodeStates = Map<String, bool>()
     for c in comps:
       if c.kind == CircuitComponentType.diode or c.kind == CircuitComponentType.led:
-        diodeStates[c.id] = true
+        diodeStates[c.id] = closedLoopIds.contains(c.id)
 
     var sol: _MnaSolution? = null
     var converged: bool = true
@@ -234,6 +237,7 @@ class CircuitSolver:
         topo: topo,
         comps: comps,
         diodeConducting: diodeStates,
+        closedLoopIds: closedLoopIds,
         timeSec: 0.0,
         isTransient: false
       )
@@ -244,6 +248,8 @@ class CircuitSolver:
       var changed: bool = false
       for c in comps:
         if c.kind != CircuitComponentType.diode and c.kind != CircuitComponentType.led:
+          continue
+        if not closedLoopIds.contains(c.id):
           continue
         v1 = sol.voltageAt(topo.netOf(c.p1))
         v2 = sol.voltageAt(topo.netOf(c.p2))
@@ -277,6 +283,7 @@ class CircuitSolver:
       comps: comps,
       sol: solvedSol,
       diodeConducting: diodeStates,
+      closedLoopIds: closedLoopIds,
       isTransient: false
     )
 
@@ -311,10 +318,13 @@ class CircuitSolver:
         if b.current.abs() > 500.0:
           warnings.add("Short-circuit warning on {c.displayName} ({b.current.abs().toStringAsFixed(1)} A)!")
       else if c.kind == CircuitComponentType.currentSource:
-        totalCurrent += c.value.abs()
-        delivered = -b.power
-        if delivered > 0.0:
-          totalPower += delivered
+        if not closedLoopIds.contains(c.id):
+          warnings.add("Open circuit: no closed path for {c.displayName}")
+        else:
+          totalCurrent += b.current.abs()
+          delivered = -b.power
+          if delivered > 0.0:
+            totalPower += delivered
 
     if sourceVoltage == 0.0:
       for c in comps:
@@ -324,16 +334,17 @@ class CircuitSolver:
 
     req = if sourceVoltage > 1e-9 and totalCurrent > 1e-9: sourceVoltage / totalCurrent else: double.infinity
 
-    steps = _buildCalculationSteps(
+    steps = if buildSteps: _buildCalculationSteps(
       doc: doc,
       topo: topo,
       sol: solvedSol,
       branches: branches,
+      closedLoopIds: closedLoopIds,
       sourceVoltage: sourceVoltage,
       totalCurrent: totalCurrent,
       req: req,
       totalPower: totalPower
-    )
+    ) else: List<CalculationStep>.empty()
 
     return CircuitDcResult(
       converged: converged,
@@ -390,6 +401,7 @@ class CircuitSolver:
       )
 
     topo = _buildTopology(doc)
+    closedLoopIds = _findClosedLoopComponents(topo, comps, isTransient: true)
     capVoltages = Map<String, double>()
     indCurrents = Map<String, double>()
     diodeStates = Map<String, bool>()
@@ -399,7 +411,7 @@ class CircuitSolver:
       else if c.kind == CircuitComponentType.inductor:
         indCurrents[c.id] = 0.0
       else if c.kind == CircuitComponentType.diode or c.kind == CircuitComponentType.led:
-        diodeStates[c.id] = true
+        diodeStates[c.id] = closedLoopIds.contains(c.id)
 
     for s in 0..<safeSteps:
       t = s * dt
@@ -411,6 +423,7 @@ class CircuitSolver:
           topo: topo,
           comps: comps,
           diodeConducting: diodeStates,
+          closedLoopIds: closedLoopIds,
           timeSec: t,
           isTransient: true,
           dt: dt,
@@ -422,6 +435,8 @@ class CircuitSolver:
         var changed: bool = false
         for c in comps:
           if c.kind != CircuitComponentType.diode and c.kind != CircuitComponentType.led:
+            continue
+          if not closedLoopIds.contains(c.id):
             continue
           vd = sol.voltageAt(topo.netOf(c.p1)) - sol.voltageAt(topo.netOf(c.p2))
           nowOn = vd >= c.value - 1e-4
@@ -440,6 +455,7 @@ class CircuitSolver:
         comps: comps,
         sol: solvedSol,
         diodeConducting: diodeStates,
+        closedLoopIds: closedLoopIds,
         isTransient: true,
         dt: dt,
         capPrevVoltages: capVoltages,
@@ -496,16 +512,18 @@ class CircuitSolver:
     resolvedProbe = probeId ?? componentId
 
     clone = doc.clone()
-    for i in 0..<count:
+    var i: int = 0
+    while i < count:
       frac = i / (count - 1)
       v = from + (to - from) * frac
       paramVals[i] = v
       clone.upsert(copyComp(target, value: v))
-      dc = solveDc(clone)
+      dc = solveDc(clone, buildSteps: false)
       totalCurr[i] = dc.totalCurrent
       totalPwr[i] = dc.totalPower
       pb = dc.branch(resolvedProbe)
       probeCurr[i] = if pb != null: pb.current.abs() else: 0.0
+      i += 1
 
     return CircuitSweepResult(
       componentId: componentId,
@@ -526,20 +544,28 @@ class CircuitSolver:
     for p in doc.namedNodes.values:
       pointSet.add(p)
 
-    var groundPoint: GridPoint? = null
+    groundPoints = Set<GridPoint>()
     for c in doc.components:
       if c.kind == CircuitComponentType.ground:
-        groundPoint = c.p1
-        break
+        groundPoints.add(c.p1)
+
+    var groundPoint: GridPoint? = if groundPoints.isNotEmpty: groundPoints.first else: null
     if groundPoint == null:
       for c in doc.components:
         if c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+          groundPoint = c.p2
+          break
+    if groundPoint == null:
+      for c in doc.components:
+        if c.kind == CircuitComponentType.currentSource:
           groundPoint = c.p2
           break
     finalGround = groundPoint ?? (if pointSet.isNotEmpty: pointSet.first else: GridPoint(0, 0))
 
     pointToNet = Map<GridPoint, int>()
     pointToNet[finalGround] = 0
+    for gp in groundPoints:
+      pointToNet[gp] = 0
     var nextId: int = 1
     sortedPoints = pointSet.toList()
     sortedPoints.sort((a: GridPoint, b: GridPoint) -> if a.y != b.y: a.y.compareTo(b.y) else: a.x.compareTo(b.x))
@@ -555,10 +581,103 @@ class CircuitSolver:
       groundPoint: finalGround
     )
 
+  _tarjanDfs(
+    u: int,
+    parentEdge: int,
+    adjTo: List<List<int>>,
+    adjEdge: List<List<int>>,
+    tin: List<int>,
+    low: List<int>,
+    isBridge: List<bool>,
+    timerBox: List<int>
+  ) -> void:
+    t = timerBox[0]
+    timerBox[0] = t + 1
+    tin[u] = t
+    low[u] = t
+    neighbors = adjTo[u]
+    edges = adjEdge[u]
+    nLen = neighbors.length
+    var i: int = 0
+    while i < nLen:
+      eIdx = edges[i]
+      if eIdx != parentEdge:
+        v = neighbors[i]
+        if tin[v] != -1:
+          if tin[v] < low[u]:
+            low[u] = tin[v]
+        else:
+          _tarjanDfs(v, eIdx, adjTo, adjEdge, tin, low, isBridge, timerBox)
+          if low[v] < low[u]:
+            low[u] = low[v]
+          if low[v] > tin[u]:
+            isBridge[eIdx] = true
+      i += 1
+
+  /// يحسب العناصر التي تنتمي إلى حلقة كهربائية مغلقة (غير جسرية) وفقاً لقانون كيرشوف للتيارات.
+  /// أي عنصر واقع على جسر/فرع مفتوح يستحيل فيزيائياً مرور تيار فيه (I = 0 A).
+  _findClosedLoopComponents(
+    topo: _Topology,
+    comps: List<CircuitComponent>,
+    isTransient: bool required
+  ) -> Set<String>:
+    n = topo.netCount
+    closedIds = Set<String>()
+    if n <= 0:
+      return closedIds
+
+    adjTo = List<List<int>>.generate(n, (i: int) -> List<int>.empty(growable: true))
+    adjEdge = List<List<int>>.generate(n, (i: int) -> List<int>.empty(growable: true))
+    var edgeCompIds: List<String> = []
+
+    for c in comps:
+      if c.kind == CircuitComponentType.ground:
+        continue
+      if c.kind == CircuitComponentType.switchComp and not c.closed:
+        continue
+      if c.kind == CircuitComponentType.capacitor and not isTransient:
+        continue
+      n1 = topo.netOf(c.p1)
+      n2 = topo.netOf(c.p2)
+      if n1 == n2:
+        if c.kind == CircuitComponentType.currentSource:
+          closedIds.add(c.id)
+        continue
+      idx = edgeCompIds.length
+      edgeCompIds.add(c.id)
+      adjTo[n1].add(n2)
+      adjEdge[n1].add(idx)
+      adjTo[n2].add(n1)
+      adjEdge[n2].add(idx)
+
+    edgeCount = edgeCompIds.length
+    if edgeCount == 0:
+      return closedIds
+
+    tin = List<int>.filled(n, -1)
+    low = List<int>.filled(n, 0)
+    isBridge = List<bool>.filled(edgeCount, false)
+    timerBox = [0]
+
+    var u: int = 0
+    while u < n:
+      if tin[u] == -1 and adjTo[u].isNotEmpty:
+        _tarjanDfs(u, -1, adjTo, adjEdge, tin, low, isBridge, timerBox)
+      u += 1
+
+    var i: int = 0
+    while i < edgeCount:
+      if not isBridge[i]:
+        closedIds.add(edgeCompIds[i])
+      i += 1
+
+    return closedIds
+
   _solveLinearMna(
     topo: _Topology required,
     comps: List<CircuitComponent> required,
     diodeConducting: Map<String, bool> required,
+    closedLoopIds: Set<String> required,
     timeSec: double required,
     isTransient: bool required,
     dt: double = 0.002,
@@ -580,8 +699,10 @@ class CircuitSolver:
     a = List<Float64List>.generate(dim, (idx: int) -> Float64List(dim))
     z = Float64List(dim)
 
-    for i in 0..<nNodes:
-      a[i][i] = a[i][i] + _gMin
+    var diag: int = 0
+    while diag < nNodes:
+      a[diag][diag] = a[diag][diag] + _gMin
+      diag += 1
 
     stampConductance = (n1: int, n2: int, g: double) -> :
       if n1 > 0:
@@ -614,7 +735,8 @@ class CircuitSolver:
         r = if c.closed: _switchClosedR else: _switchOpenR
         stampConductance(n1, n2, 1.0 / r)
       else if c.kind == CircuitComponentType.currentSource:
-        stampCurrent(n1, n2, c.value)
+        if closedLoopIds.contains(c.id):
+          stampCurrent(n1, n2, c.value)
       else if c.kind == CircuitComponentType.capacitor:
         if not isTransient:
           stampConductance(n1, n2, 1.0 / _capDcR)
@@ -634,7 +756,7 @@ class CircuitSolver:
           stampConductance(n1, n2, geq)
           stampCurrent(n1, n2, iPrev)
       else if c.kind == CircuitComponentType.diode or c.kind == CircuitComponentType.led:
-        isOn = diodeConducting[c.id] ?? true
+        isOn = diodeConducting[c.id] ?? false
         if isOn:
           g = 1.0 / _diodeOnR
           stampConductance(n1, n2, g)
@@ -662,12 +784,16 @@ class CircuitSolver:
       return null
 
     voltages = Float64List(topo.netCount)
-    for i in 0..<nNodes:
-      voltages[i + 1] = x[i]
+    var ni: int = 0
+    while ni < nNodes:
+      voltages[ni + 1] = x[ni]
+      ni += 1
 
     vCurrents = Map<String, double>()
-    for i in 0..<vSources.length:
-      vCurrents[vSources[i].id] = x[nNodes + i]
+    var vi: int = 0
+    while vi < vSources.length:
+      vCurrents[vSources[vi].id] = x[nNodes + vi]
+      vi += 1
 
     return _MnaSolution(nodeVoltages: voltages, vSourceCurrents: vCurrents)
 
@@ -676,6 +802,7 @@ class CircuitSolver:
     comps: List<CircuitComponent> required,
     sol: _MnaSolution required,
     diodeConducting: Map<String, bool> required,
+    closedLoopIds: Set<String> required,
     isTransient: bool required,
     dt: double = 0.002,
     capPrevVoltages: Map<String, double>? = null,
@@ -691,8 +818,15 @@ class CircuitSolver:
 
       var current: double = 0.0
       var conducting: bool = true
+      inLoop = closedLoopIds.contains(c.id)
 
-      if c.kind == CircuitComponentType.wire:
+      if not inLoop:
+        current = 0.0
+        if c.kind == CircuitComponentType.switchComp:
+          conducting = c.closed
+        else if c.kind == CircuitComponentType.diode or c.kind == CircuitComponentType.led or c.kind == CircuitComponentType.currentSource:
+          conducting = false
+      else if c.kind == CircuitComponentType.wire:
         current = dv / _wireResistance
       else if c.kind == CircuitComponentType.resistor or c.kind == CircuitComponentType.lamp:
         current = dv / math.max<double>(1e-4, c.value.abs())
@@ -703,7 +837,7 @@ class CircuitSolver:
         current = c.value
       else if c.kind == CircuitComponentType.capacitor:
         if not isTransient:
-          current = dv / _capDcR
+          current = 0.0
         else:
           farads = math.max<double>(1e-12, c.value.abs() * 1e-6)
           vPrev = if capPrevVoltages != null: (capPrevVoltages[c.id] ?? 0.0) else: 0.0
@@ -740,6 +874,7 @@ class CircuitSolver:
     topo: _Topology required,
     sol: _MnaSolution required,
     branches: Map<String, BranchSolution> required,
+    closedLoopIds: Set<String> required,
     sourceVoltage: double required,
     totalCurrent: double required,
     req: double required,
@@ -774,11 +909,18 @@ class CircuitSolver:
         continue
       nodeName = rootLabels[root] ?? "N{root}"
       var terms: List<String> = []
+      var currentOffset: double = 0.0
       for c in doc.components:
-        if c.kind != CircuitComponentType.resistor and c.kind != CircuitComponentType.lamp:
-          continue
         r1 = uf.find(topo.netOf(c.p1))
         r2 = uf.find(topo.netOf(c.p2))
+        if c.kind == CircuitComponentType.currentSource and closedLoopIds.contains(c.id):
+          if r1 == root and r2 != root:
+            currentOffset += c.value
+          else if r2 == root and r1 != root:
+            currentOffset -= c.value
+          continue
+        if c.kind != CircuitComponentType.resistor and c.kind != CircuitComponentType.lamp:
+          continue
         if r1 != root and r2 != root:
           continue
         other = if r1 == root: r2 else: r1
@@ -792,9 +934,14 @@ class CircuitSolver:
           otherName = rootLabels[other] ?? "N{other}"
           terms.add("(V_{nodeName} - V_{otherName})/{rText}")
       if terms.isNotEmpty:
+        var lhs: String = terms.join(" + ")
+        if currentOffset > 1e-6:
+          lhs = "{lhs} + {_fmtCompact(currentOffset)}A"
+        else if currentOffset < -1e-6:
+          lhs = "{lhs} - {_fmtCompact(-currentOffset)}A"
         vSolved = sol.voltageAt(topo.netOf(pt))
         kclEqs.add(CalculationEquation(
-          expression: "{nodeName}:  {terms.join(' + ')} = 0   ⇒   V_{nodeName} = {_fmtCompact(vSolved)} V",
+          expression: "{nodeName}:  {lhs} = 0   ⇒   V_{nodeName} = {_fmtCompact(vSolved)} V",
           colorHex: "#34D399"
         ))
 
@@ -842,6 +989,11 @@ class CircuitSolver:
           expression: "{c.displayName} [{swState}]  ⇒  I = {_fmtCompact(b.current.abs())} A",
           colorHex: c.colorHex
         ))
+      else if c.kind == CircuitComponentType.currentSource and not b.conducting:
+        branchEqs.add(CalculationEquation(
+          expression: "{c.displayName} [OPEN]  ⇒  I = 0 A",
+          colorHex: "#FB7185"
+        ))
       else:
         branchEqs.add(CalculationEquation(
           expression: "{c.displayName}: ΔV = {_fmtCompact(b.voltageDrop)}V,  I = {_fmtCompact(b.current.abs())} A",
@@ -867,10 +1019,16 @@ class CircuitSolver:
         expression: "R_eq = V / I_T = {_fmtCompact(sourceVoltage)} / {_fmtCompact(totalCurrent)} = {_fmtCompact(req)} Ω",
         colorHex: "#38BDF8"
       ))
-    finalEqs.add(CalculationEquation(
-      expression: "P = V × I_T = {_fmtCompact(sourceVoltage)} × {_fmtCompact(totalCurrent)} = {_fmtCompact(totalPower)} W",
-      colorHex: "#FBBF24"
-    ))
+    if sourceVoltage > 1e-9:
+      finalEqs.add(CalculationEquation(
+        expression: "P = V × I_T = {_fmtCompact(sourceVoltage)} × {_fmtCompact(totalCurrent)} = {_fmtCompact(totalPower)} W",
+        colorHex: "#FBBF24"
+      ))
+    else:
+      finalEqs.add(CalculationEquation(
+        expression: "P = {_fmtCompact(totalPower)} W",
+        colorHex: "#FBBF24"
+      ))
     lastNo = steps.length + 1
     steps.add(CalculationStep(
       index: lastNo,

@@ -1,5 +1,6 @@
 # اللوحة التفاعلية للدارات الكهربائية بسرعة 60 إطار/ثانية (سحب وإفلات، رسم أسلاك، تمديد الأطراف، وتدفق الإلكترونات المضيئة) — 100% قدس
 use dart:math as math
+use package:flutter/gestures.dart
 use package:flutter/material.dart
 use circuit_kernel
 use circuit_model
@@ -26,6 +27,48 @@ enum _HitPart:
 class _HitResult:
   id: String required
   part: _HitPart required
+
+_cachedBoardTextPainter(
+  cache: Map<String, TextPainter>,
+  text: String,
+  color: Color required,
+  size: double required,
+  bold: bool required
+) -> TextPainter:
+  key = "{text}|{color.toARGB32()}|{size}|{bold}"
+  existing = cache[key]
+  if existing != null:
+    return existing
+  if cache.length > 256:
+    cache.clear()
+  tp = TextPainter(
+    text: TextSpan(
+      text: text,
+      style: TextStyle(
+        color: color,
+        fontSize: size,
+        fontWeight: if bold: FontWeight.w700 else: FontWeight.w500,
+        fontFamily: "JetBrainsMono"
+      )
+    ),
+    textDirection: TextDirection.ltr
+  )
+  tp.layout()
+  cache[key] = tp
+  return tp
+
+_localizeBoardWarning(raw: String, isArabic: bool) -> String:
+  if not isArabic:
+    return raw
+  if raw.startsWith("Open circuit: no closed path for "):
+    comp = raw.substring("Open circuit: no closed path for ".length)
+    return "دارة مفتوحة — لا يوجد مسار مغلق لـ {comp}"
+  if raw.startsWith("Short-circuit warning on "):
+    rest = raw.substring("Short-circuit warning on ".length)
+    return "تحذير دائرة قصر على {rest}"
+  if raw.startsWith("Singular circuit matrix"):
+    return "مصفوفة دارة شاذة — تحقق من مصادر الجهد المقصورة"
+  return raw
 
 _distanceToSegment(p: Offset, a: Offset, b: Offset) -> double:
   ab = b - a
@@ -93,6 +136,10 @@ class InteractiveCircuitBoard extends StatefulWidget:
 
 class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with SingleTickerProviderStateMixin:
   var _anim: AnimationController? = null
+  _localRepaint: ValueNotifier<int> = ValueNotifier<int>(0)
+  _tpCache: Map<String, TextPainter> = Map<String, TextPainter>()
+  var _repaintListenable: Listenable? = null
+
   var _gridSize: double = 28.0
   var _panOffset: Offset = Offset(24.0, 24.0)
   var _hasAutoCentered: bool = false
@@ -102,9 +149,14 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
   var _dragCompId: String? = null
   var _dragStartGrid: GridPoint? = null
   var _dragCurrentGrid: GridPoint? = null
+  var _dragGrabOffset: Offset = Offset.zero
+  var _dragSubOffset: Offset = Offset.zero
   var _panStartFocal: Offset? = null
   var _panStartOffset: Offset? = null
   var _dragUndoPushed: bool = false
+
+  var _dropHoverKind: CircuitComponentType? = null
+  var _dropHoverGrid: GridPoint? = null
 
   @override
   initState() -> void:
@@ -112,6 +164,7 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
     ac = AnimationController(vsync: this, duration: Duration(seconds: 2))
     ac.repeat()
     _anim = ac
+    _repaintListenable = Listenable.merge([ac, widget.host.boardNotifier, _localRepaint])
     widget.host.addListener(_onHostChanged)
 
   @override
@@ -120,7 +173,13 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
     if oldWidget.host != widget.host:
       oldWidget.host.removeListener(_onHostChanged)
       widget.host.addListener(_onHostChanged)
+      ac = _anim
+      if ac != null:
+        _repaintListenable = Listenable.merge([ac, widget.host.boardNotifier, _localRepaint])
     _syncAnimation()
+
+  _bumpLocal() -> void:
+    _localRepaint.value = _localRepaint.value + 1
 
   _onHostChanged() -> void:
     _syncAnimation()
@@ -144,6 +203,8 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
   @override
   dispose() -> void:
     widget.host.removeListener(_onHostChanged)
+    _localRepaint.dispose()
+    _tpCache.clear()
     ac = _anim
     if ac != null:
       ac.dispose()
@@ -194,9 +255,9 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
     if selectedId != null:
       sel = widget.host.document.byId(selectedId)
       if sel != null:
-        if (local - _gridToScreen(sel.p1)).distance <= 18.0:
+        if (local - _gridToScreen(sel.p1)).distance <= 24.0:
           return _HitResult(id: sel.id, part: _HitPart.p1)
-        if not compIsOneTerminal(sel.kind) and (local - _gridToScreen(sel.p2)).distance <= 18.0:
+        if not compIsOneTerminal(sel.kind) and (local - _gridToScreen(sel.p2)).distance <= 24.0:
           return _HitResult(id: sel.id, part: _HitPart.p2)
 
     comps = widget.host.document.components
@@ -210,11 +271,11 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
         a = _gridToScreen(c.p1)
         b = _gridToScreen(c.p2)
         if compIsOneTerminal(c.kind):
-          if (local - a).distance <= 20.0:
+          if (local - a).distance <= 24.0:
             return _HitResult(id: c.id, part: _HitPart.body)
           continue
         dist = _distanceToSegment(local, a, b)
-        thresh = if passWires: 13.0 else: 20.0
+        thresh = if passWires: 18.0 else: 24.0
         if dist <= thresh:
           return _HitResult(id: c.id, part: _HitPart.body)
     return null
@@ -227,8 +288,9 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
     ptKind = widget.placeType
     if widget.activeTool == CircuitBoardTool.place and ptKind != null:
       pt = _screenToGrid(local)
-      p2 = if compIsOneTerminal(ptKind): pt else: GridPoint(pt.x + 3, pt.y)
-      widget.host.addComponentVisual(ptKind, pt, p2)
+      p1 = if compIsOneTerminal(ptKind): pt else: GridPoint(pt.x - 1, pt.y)
+      p2 = if compIsOneTerminal(ptKind): pt else: GridPoint(pt.x + 2, pt.y)
+      widget.host.addComponentVisual(ptKind, p1, p2)
       cb = widget.onToolReset
       if cb != null:
         cb()
@@ -256,27 +318,29 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
     local = details.localPosition
     gridPt = _screenToGrid(local)
     _dragUndoPushed = false
+    _dragSubOffset = Offset.zero
 
     if widget.activeTool == CircuitBoardTool.wire or (widget.activeTool == CircuitBoardTool.place and widget.placeType != null):
       _dragKind = _DragKind.drawNew
       _dragStartGrid = gridPt
       _dragCurrentGrid = gridPt
-      setState(() -> null)
+      _bumpLocal()
       return
 
     hit = _hitTest(local)
     if hit != null:
-      widget.host.selectComponent(hit.id)
+      widget.host.selectComponent(hit.id, deferNotify: true)
       _dragCompId = hit.id
       _dragStartGrid = gridPt
       _dragCurrentGrid = gridPt
+      _dragGrabOffset = local - _gridToScreen(gridPt)
       if hit.part == _HitPart.p1:
         _dragKind = _DragKind.moveP1
       else if hit.part == _HitPart.p2:
         _dragKind = _DragKind.moveP2
       else:
         _dragKind = _DragKind.moveBody
-      setState(() -> null)
+      _bumpLocal()
       return
 
     _dragKind = _DragKind.panBoard
@@ -287,47 +351,78 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
     if not widget.interactive:
       return
     local = details.localPosition
-    gridPt = _screenToGrid(local)
 
     if _dragKind == _DragKind.panBoard:
       focal = _panStartFocal
       baseOff = _panStartOffset
       if focal != null and baseOff != null:
-        setState(() -> :
-          _panOffset = baseOff + (local - focal)
-        )
-    else if _dragKind == _DragKind.drawNew:
+        _panOffset = baseOff + (local - focal)
+        _bumpLocal()
+      return
+
+    if _dragKind == _DragKind.drawNew:
+      gridPt = _screenToGrid(local)
       if _dragCurrentGrid != gridPt:
-        setState(() -> :
+        _dragCurrentGrid = gridPt
+        _bumpLocal()
+      return
+
+    if _dragKind == _DragKind.moveP1 or _dragKind == _DragKind.moveP2:
+      cid = _dragCompId
+      gridPt = _screenToGrid(local)
+      isFirst = _dragKind == _DragKind.moveP1
+      if cid != null:
+        if _dragCurrentGrid != gridPt:
+          widget.host.moveTerminalVisual(
+            cid,
+            isFirstTerminal: isFirst,
+            target: gridPt,
+            pushUndo: not _dragUndoPushed,
+            deferHeavy: true
+          )
+          _dragUndoPushed = true
           _dragCurrentGrid = gridPt
-        )
-    else if _dragKind == _DragKind.moveP1:
+        comp = widget.host.document.byId(cid)
+        if comp != null:
+          anchor = _gridToScreen(if isFirst: comp.p1 else: comp.p2)
+          _dragSubOffset = local - anchor
+          _bumpLocal()
+      return
+
+    if _dragKind == _DragKind.moveBody:
       cid = _dragCompId
-      if cid != null and _dragCurrentGrid != gridPt:
-        widget.host.moveTerminalVisual(cid, isFirstTerminal: true, target: gridPt, pushUndo: not _dragUndoPushed)
-        _dragUndoPushed = true
-        _dragCurrentGrid = gridPt
-    else if _dragKind == _DragKind.moveP2:
-      cid = _dragCompId
-      if cid != null and _dragCurrentGrid != gridPt:
-        widget.host.moveTerminalVisual(cid, isFirstTerminal: false, target: gridPt, pushUndo: not _dragUndoPushed)
-        _dragUndoPushed = true
-        _dragCurrentGrid = gridPt
-    else if _dragKind == _DragKind.moveBody:
-      cid = _dragCompId
-      curG = _dragCurrentGrid
+      var curG: GridPoint? = _dragCurrentGrid
       if cid != null and curG != null:
+        adjusted = local - _dragGrabOffset
+        gridPt = _screenToGrid(adjusted)
         dx = gridPt.x - curG.x
         dy = gridPt.y - curG.y
         if dx != 0 or dy != 0:
-          widget.host.moveComponentVisual(cid, dx, dy, pushUndo: not _dragUndoPushed)
+          widget.host.moveComponentVisual(
+            cid,
+            dx,
+            dy,
+            pushUndo: not _dragUndoPushed,
+            deferHeavy: true
+          )
           _dragUndoPushed = true
           _dragCurrentGrid = gridPt
+        _dragSubOffset = adjusted - _gridToScreen(gridPt)
+        _bumpLocal()
 
-  _handlePanEnd(details: DragEndDetails) -> void:
+  _finishDrag(commitNew: bool required) -> void:
     startG = _dragStartGrid
     curG = _dragCurrentGrid
-    if _dragKind == _DragKind.drawNew and startG != null and curG != null:
+    wasNew = _dragKind == _DragKind.drawNew
+    _dragKind = _DragKind.none
+    _dragCompId = null
+    _dragStartGrid = null
+    _dragCurrentGrid = null
+    _dragGrabOffset = Offset.zero
+    _dragSubOffset = Offset.zero
+    _bumpLocal()
+
+    if commitNew and wasNew and startG != null and curG != null:
       k = if widget.activeTool == CircuitBoardTool.wire: CircuitComponentType.wire else: (widget.placeType ?? CircuitComponentType.resistor)
       p2 = if compIsOneTerminal(k): startG else: (if curG == startG: GridPoint(startG.x + 3, startG.y) else: curG)
       widget.host.addComponentVisual(k, startG, p2)
@@ -335,15 +430,19 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
         cb = widget.onToolReset
         if cb != null:
           cb()
-    setState(() -> :
-      _dragKind = _DragKind.none
-      _dragCompId = null
-      _dragStartGrid = null
-      _dragCurrentGrid = null
-    )
+      return
+
+    widget.host.commitDeferredEdit()
+
+  _handlePanEnd(details: DragEndDetails) -> void:
+    _finishDrag(commitNew: true)
+
+  _handlePanCancel() -> void:
+    _finishDrag(commitNew: false)
 
   @override
   build(context: BuildContext) -> Widget:
+    repaintListenable = _repaintListenable!
     ac = _anim!
     content = LayoutBuilder(
       builder: (ctx: BuildContext, constraints: BoxConstraints) -> :
@@ -352,15 +451,37 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
           _autoFit(size)
 
         return DragTarget<CircuitComponentType>(
-          onAcceptWithDetails: (details: DragTargetDetails<CircuitComponentType>) -> :
+          onMove: (details: DragTargetDetails<CircuitComponentType>) -> :
             if not widget.interactive:
               return
             ro = ctx.findRenderObject()
             if ro is RenderBox:
               local = ro.globalToLocal(details.offset)
-              p1 = _screenToGrid(local)
+              g = _screenToGrid(local)
+              if _dropHoverKind != details.data or _dropHoverGrid != g:
+                _dropHoverKind = details.data
+                _dropHoverGrid = g
+                _bumpLocal()
+          ,
+          onLeave: (data: CircuitComponentType?) -> :
+            if _dropHoverKind != null or _dropHoverGrid != null:
+              _dropHoverKind = null
+              _dropHoverGrid = null
+              _bumpLocal()
+          ,
+          onAcceptWithDetails: (details: DragTargetDetails<CircuitComponentType>) -> :
+            _dropHoverKind = null
+            _dropHoverGrid = null
+            _bumpLocal()
+            if not widget.interactive:
+              return
+            ro = ctx.findRenderObject()
+            if ro is RenderBox:
+              local = ro.globalToLocal(details.offset)
+              center = _screenToGrid(local)
               k = details.data
-              p2 = if compIsOneTerminal(k): p1 else: GridPoint(p1.x + 3, p1.y)
+              p1 = if compIsOneTerminal(k): center else: GridPoint(center.x - 1, center.y)
+              p2 = if compIsOneTerminal(k): center else: GridPoint(center.x + 2, center.y)
               widget.host.addComponentVisual(k, p1, p2)
               cb = widget.onToolReset
               if cb != null:
@@ -368,32 +489,49 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
           ,
           builder: (bctx: BuildContext, candidateData: List<CircuitComponentType?>, rejectedData: List<dynamic>) -> :
             isHoveringDrop = candidateData.isNotEmpty
-            ghostKind = if _dragKind == _DragKind.drawNew: (if widget.activeTool == CircuitBoardTool.wire: CircuitComponentType.wire else: widget.placeType) else: null
+            dir = Directionality.of(bctx)
 
             var stackChildren: List<Widget> = [
               Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTapUp: _handleTapUp,
-                  onPanStart: _handlePanStart,
-                  onPanUpdate: _handlePanUpdate,
-                  onPanEnd: _handlePanEnd,
-                  child: AnimatedBuilder(
-                    animation: ac,
-                    builder: (actx: BuildContext, ch: Widget?) -> CustomPaint(
-                      painter: _CircuitBoardPainter(
-                        doc: widget.host.document,
-                        dc: widget.host.dcResult,
-                        selectedId: widget.host.selectedComponentId,
-                        gridSize: _gridSize,
-                        panOffset: _panOffset,
-                        phase: ac.value,
-                        electronFlow: widget.host.electronFlow,
-                        showCurrents: widget.host.showCurrents,
-                        showVoltages: widget.host.showVoltages,
-                        ghostKind: ghostKind,
-                        ghostStart: _dragStartGrid,
-                        ghostEnd: _dragCurrentGrid
+                child: MediaQuery(
+                  data: MediaQuery.of(bctx).copyWith(
+                    gestureSettings: DeviceGestureSettings(touchSlop: 5.5)
+                  ),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    dragStartBehavior: DragStartBehavior.down,
+                    onTapUp: _handleTapUp,
+                    onPanStart: _handlePanStart,
+                    onPanUpdate: _handlePanUpdate,
+                    onPanEnd: _handlePanEnd,
+                    onPanCancel: _handlePanCancel,
+                    child: RepaintBoundary(
+                      child: AnimatedBuilder(
+                        animation: repaintListenable,
+                        builder: (actx: BuildContext, ch: Widget?) -> :
+                          ghostKind = if _dragKind == _DragKind.drawNew: (if widget.activeTool == CircuitBoardTool.wire: CircuitComponentType.wire else: widget.placeType) else: null
+                          return CustomPaint(
+                            painter: _CircuitBoardPainter(
+                              doc: widget.host.document,
+                              dc: widget.host.dcResult,
+                              selectedId: widget.host.selectedComponentId,
+                              gridSize: _gridSize,
+                              panOffset: _panOffset,
+                              phase: ac.value,
+                              electronFlow: widget.host.electronFlow,
+                              showCurrents: widget.host.showCurrents,
+                              showVoltages: widget.host.showVoltages,
+                              ghostKind: ghostKind,
+                              ghostStart: _dragStartGrid,
+                              ghostEnd: _dragCurrentGrid,
+                              dragCompId: _dragCompId,
+                              dragKind: _dragKind,
+                              dragSubOffset: _dragSubOffset,
+                              dropHoverKind: _dropHoverKind,
+                              dropHoverGrid: _dropHoverGrid,
+                              tpCache: _tpCache
+                            )
+                          )
                       )
                     )
                   )
@@ -422,10 +560,11 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11.0)
                 ))
-              stackChildren.add(Positioned(
+              stackChildren.add(Positioned.directional(
+                textDirection: dir,
                 top: 10.0,
-                left: 12.0,
-                right: 92.0,
+                start: 12.0,
+                end: 112.0,
                 child: IgnorePointer(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -435,9 +574,10 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
               ))
 
             legendTxt = if widget.host.electronFlow: (if widget.isArabic: "النقاط المضيئة = تدفق الإلكترونات (− ← +)" else: "Glowing dots = electron flow (− → +)") else: (if widget.isArabic: "النقاط المضيئة = التيار الاصطلاحي (+ ← −)" else: "Glowing dots = conventional current (+ → −)")
-            stackChildren.add(Positioned(
+            stackChildren.add(Positioned.directional(
+              textDirection: dir,
               bottom: 8.0,
-              left: 12.0,
+              start: 12.0,
               child: IgnorePointer(
                 child: Container(
                   padding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 3.0),
@@ -455,60 +595,76 @@ class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with 
             ))
 
             if widget.interactive:
-              stackChildren.add(Positioned(
+              stackChildren.add(Positioned.directional(
+                textDirection: dir,
                 top: 8.0,
-                right: 8.0,
+                end: 8.0,
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     _MiniCanvasBtn(
                       icon: Icons.remove,
                       tooltip: "Zoom Out",
-                      onTap: () -> setState(() -> :
+                      onTap: () -> :
                         _gridSize = (_gridSize - 4.0).clamp(16.0, 56.0).toDouble()
-                      )
+                        _bumpLocal()
                     ),
                     SizedBox(width: 4.0),
                     _MiniCanvasBtn(
                       icon: Icons.add,
                       tooltip: "Zoom In",
-                      onTap: () -> setState(() -> :
+                      onTap: () -> :
                         _gridSize = (_gridSize + 4.0).clamp(16.0, 56.0).toDouble()
-                      )
+                        _bumpLocal()
                     ),
                     SizedBox(width: 4.0),
                     _MiniCanvasBtn(
                       icon: Icons.center_focus_strong,
                       tooltip: if widget.isArabic: "توسيط الدارة" else: "Fit View",
-                      onTap: () -> setState(() -> :
+                      onTap: () -> :
                         _autoFit(size)
-                      )
+                        _bumpLocal()
                     )
                   ]
                 )
               ))
 
-            if widget.host.dcResult.warnings.isNotEmpty:
-              stackChildren.add(Positioned(
-                bottom: 8.0,
-                right: 8.0,
-                child: Container(
-                  padding: EdgeInsets.symmetric(horizontal: 10.0, vertical: 4.0),
-                  decoration: BoxDecoration(
-                    color: Color(0xDD7F1D1D),
-                    borderRadius: BorderRadius.circular(8.0),
-                    border: Border.all(color: Color(0xFFEF4444))
-                  ),
-                  child: Text(
-                    widget.host.dcResult.warnings.first,
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 11.0,
-                      fontWeight: FontWeight.w600
+            stackChildren.add(Positioned.directional(
+              textDirection: dir,
+              bottom: 34.0,
+              start: 12.0,
+              end: 12.0,
+              child: IgnorePointer(
+                child: ListenableBuilder(
+                  listenable: widget.host.boardNotifier,
+                  builder: (wctx: BuildContext, child: Widget?) -> :
+                    warns = widget.host.dcResult.warnings
+                    if warns.isEmpty:
+                      return SizedBox.shrink()
+                    return Align(
+                      alignment: AlignmentDirectional.bottomEnd,
+                      child: Container(
+                        padding: EdgeInsets.symmetric(horizontal: 10.0, vertical: 4.0),
+                        decoration: BoxDecoration(
+                          color: Color(0xDD7F1D1D),
+                          borderRadius: BorderRadius.circular(8.0),
+                          border: Border.all(color: Color(0xFFEF4444))
+                        ),
+                        child: Text(
+                          _localizeBoardWarning(warns.first, widget.isArabic),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 11.0,
+                            fontWeight: FontWeight.w600
+                          )
+                        )
+                      )
                     )
-                  )
                 )
-              ))
+              )
+            ))
 
             return Container(
               decoration: BoxDecoration(
@@ -568,6 +724,12 @@ class _CircuitBoardPainter extends CustomPainter:
   ghostKind: CircuitComponentType? = null
   ghostStart: GridPoint? = null
   ghostEnd: GridPoint? = null
+  dragCompId: String? = null
+  dragKind: _DragKind = _DragKind.none
+  dragSubOffset: Offset = Offset.zero
+  dropHoverKind: CircuitComponentType? = null
+  dropHoverGrid: GridPoint? = null
+  tpCache: Map<String, TextPainter> required
 
   _pt(g: GridPoint) -> Offset = Offset(g.x * gridSize + panOffset.dx, g.y * gridSize + panOffset.dy)
 
@@ -599,6 +761,34 @@ class _CircuitBoardPainter extends CustomPainter:
       canvas.drawCircle(a, 5.0, dotP)
       canvas.drawCircle(b, 5.0, dotP)
 
+    hk = dropHoverKind
+    hg = dropHoverGrid
+    if hk != null and hg != null:
+      previewColor = _parseBoardColorHex(compDefaultColorHex(hk))
+      p1 = if compIsOneTerminal(hk): hg else: GridPoint(hg.x - 1, hg.y)
+      p2 = if compIsOneTerminal(hk): hg else: GridPoint(hg.x + 2, hg.y)
+      a = _pt(p1)
+      b = _pt(p2)
+      ringP = Paint()
+      ringP.color = previewColor.withValues(alpha: 0.30)
+      ringP.strokeWidth = 14.0
+      ringP.strokeCap = StrokeCap.round
+      if compIsOneTerminal(hk):
+        canvas.drawCircle(a, 14.0, ringP)
+      else:
+        canvas.drawLine(a, b, ringP)
+      lineP = Paint()
+      lineP.color = previewColor
+      lineP.strokeWidth = 2.5
+      lineP.strokeCap = StrokeCap.round
+      if not compIsOneTerminal(hk):
+        canvas.drawLine(a, b, lineP)
+      dotP = Paint()
+      dotP.color = Colors.white
+      canvas.drawCircle(a, 4.5, dotP)
+      if not compIsOneTerminal(hk):
+        canvas.drawCircle(b, 4.5, dotP)
+
   _drawGrid(canvas: Canvas, size: Size) -> void:
     linePaint = Paint()
     linePaint.color = Color(0xFF192430)
@@ -613,8 +803,30 @@ class _CircuitBoardPainter extends CustomPainter:
       y += gridSize
 
   _drawComponent(canvas: Canvas, c: CircuitComponent) -> void:
-    a = _pt(c.p1)
-    b = _pt(c.p2)
+    snapA = _pt(c.p1)
+    snapB = _pt(c.p2)
+    isDraggingThis = dragCompId == c.id and dragSubOffset != Offset.zero
+
+    var a: Offset = snapA
+    var b: Offset = snapB
+    if isDraggingThis:
+      if dragKind == _DragKind.moveBody:
+        a = snapA + dragSubOffset
+        b = snapB + dragSubOffset
+      else if dragKind == _DragKind.moveP1:
+        a = snapA + dragSubOffset
+      else if dragKind == _DragKind.moveP2:
+        b = snapB + dragSubOffset
+
+      snapRing = Paint()
+      snapRing.color = Color(0x6638BDF8)
+      snapRing.style = PaintingStyle.stroke
+      snapRing.strokeWidth = 1.6
+      if dragKind == _DragKind.moveBody or dragKind == _DragKind.moveP1:
+        canvas.drawCircle(snapA, 6.0, snapRing)
+      if not compIsOneTerminal(c.kind) and (dragKind == _DragKind.moveBody or dragKind == _DragKind.moveP2):
+        canvas.drawCircle(snapB, 6.0, snapRing)
+
     sol = dc.branch(c.id)
     current = if sol != null: sol.current else: 0.0
     absI = current.abs()
@@ -711,11 +923,11 @@ class _CircuitBoardPainter extends CustomPainter:
 
     if absI > 0.05:
       glowP = Paint()
-      glowP.color = color.withValues(alpha: 0.35)
+      glowP.color = color.withValues(alpha: 0.22)
       glowP.style = PaintingStyle.stroke
-      glowP.strokeWidth = 6.5
+      glowP.strokeWidth = 7.0
       glowP.strokeJoin = StrokeJoin.round
-      glowP.maskFilter = MaskFilter.blur(BlurStyle.normal, 4.0)
+      glowP.strokeCap = StrokeCap.round
       canvas.drawPath(path, glowP)
 
     mainP = Paint()
@@ -846,10 +1058,12 @@ class _CircuitBoardPainter extends CustomPainter:
 
     if isLed and conducting and absI > 0.002:
       glowFactor = (absI * 25.0).clamp(0.25, 1.0).toDouble()
-      glowP = Paint()
-      glowP.color = color.withValues(alpha: 0.35 * glowFactor)
-      glowP.maskFilter = MaskFilter.blur(BlurStyle.normal, 10.0)
-      canvas.drawCircle(Offset(mid, 0.0), 14.0 + glowFactor * 14.0, glowP)
+      outerGlow = Paint()
+      outerGlow.color = color.withValues(alpha: 0.14 * glowFactor)
+      canvas.drawCircle(Offset(mid, 0.0), 18.0 + glowFactor * 14.0, outerGlow)
+      innerGlow = Paint()
+      innerGlow.color = color.withValues(alpha: 0.28 * glowFactor)
+      canvas.drawCircle(Offset(mid, 0.0), 12.0 + glowFactor * 8.0, innerGlow)
 
     tri = Path()
     tri.moveTo(mid - half, -10.0)
@@ -907,10 +1121,12 @@ class _CircuitBoardPainter extends CustomPainter:
 
     if watts > 0.05:
       glow = (watts / 6.0).clamp(0.25, 1.0).toDouble()
-      glowP = Paint()
-      glowP.color = color.withValues(alpha: 0.45 * glow)
-      glowP.maskFilter = MaskFilter.blur(BlurStyle.normal, 12.0)
-      canvas.drawCircle(Offset(mid, 0.0), 14.0 + glow * 16.0, glowP)
+      outerGlow = Paint()
+      outerGlow.color = color.withValues(alpha: 0.16 * glow)
+      canvas.drawCircle(Offset(mid, 0.0), 19.0 + glow * 15.0, outerGlow)
+      innerGlow = Paint()
+      innerGlow.color = color.withValues(alpha: 0.32 * glow)
+      canvas.drawCircle(Offset(mid, 0.0), 15.0 + glow * 8.0, innerGlow)
 
     bgP = Paint()
     bgP.color = Color(0xFF1E293B)
@@ -955,9 +1171,10 @@ class _CircuitBoardPainter extends CustomPainter:
     count = math.max<int>(1, (len / 72.0).round()).clamp(1, 5).toInt()
     dotColor = if isWire: Color(0xFF2DD4BF) else: baseColor
 
-    haloP = Paint()
-    haloP.color = dotColor.withValues(alpha: 0.35)
-    haloP.maskFilter = MaskFilter.blur(BlurStyle.normal, 4.0)
+    outerHaloP = Paint()
+    outerHaloP.color = dotColor.withValues(alpha: 0.16)
+    midHaloP = Paint()
+    midHaloP.color = dotColor.withValues(alpha: 0.34)
     orbP = Paint()
     orbP.color = dotColor
     coreP = Paint()
@@ -968,9 +1185,10 @@ class _CircuitBoardPainter extends CustomPainter:
       if not forward:
         frac = 1.0 - frac
       pos = Offset.lerp(a, b, frac)!
-      canvas.drawCircle(pos, 8.0, haloP)
-      canvas.drawCircle(pos, 4.0, orbP)
-      canvas.drawCircle(pos, 1.8, coreP)
+      canvas.drawCircle(pos, 9.0, outerHaloP)
+      canvas.drawCircle(pos, 5.6, midHaloP)
+      canvas.drawCircle(pos, 3.6, orbP)
+      canvas.drawCircle(pos, 1.7, coreP)
 
   _drawComponentAnnotations(
     canvas: Canvas,
@@ -1050,19 +1268,7 @@ class _CircuitBoardPainter extends CustomPainter:
     borderColor: Color required,
     textColor: Color required
   ) -> void:
-    tp = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: TextStyle(
-          color: textColor,
-          fontSize: 10.5,
-          fontWeight: FontWeight.w700,
-          fontFamily: "JetBrainsMono"
-        )
-      ),
-      textDirection: TextDirection.ltr
-    )
-    tp.layout()
+    tp = _cachedBoardTextPainter(tpCache, text, color: textColor, size: 10.5, bold: true)
 
     rect = RRect.fromRectAndRadius(
       Rect.fromCenter(center: center, width: tp.width + 12.0, height: tp.height + 6.0),
@@ -1088,19 +1294,7 @@ class _CircuitBoardPainter extends CustomPainter:
     size: double required,
     bold: bool = false
   ) -> void:
-    tp = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: TextStyle(
-          color: color,
-          fontSize: size,
-          fontWeight: if bold: FontWeight.w700 else: FontWeight.w500,
-          fontFamily: "JetBrainsMono"
-        )
-      ),
-      textDirection: TextDirection.ltr
-    )
-    tp.layout()
+    tp = _cachedBoardTextPainter(tpCache, text, color: color, size: size, bold: bold)
     tp.paint(canvas, pos)
 
   _paintCenteredText(
@@ -1111,19 +1305,7 @@ class _CircuitBoardPainter extends CustomPainter:
     size: double required,
     bold: bool = false
   ) -> void:
-    tp = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: TextStyle(
-          color: color,
-          fontSize: size,
-          fontWeight: if bold: FontWeight.w700 else: FontWeight.w500,
-          fontFamily: "JetBrainsMono"
-        )
-      ),
-      textDirection: TextDirection.ltr
-    )
-    tp.layout()
+    tp = _cachedBoardTextPainter(tpCache, text, color: color, size: size, bold: bold)
     tp.paint(canvas, Offset(center.dx - tp.width / 2.0, center.dy - tp.height / 2.0))
 
   @override

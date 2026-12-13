@@ -212,6 +212,28 @@ class _QudsCircuitWorkbenchState extends State<QudsCircuitWorkbench> with Single
     color = _parseWorkbenchHex(compDefaultColorHex(k))
     titleTxt = compTitle(k, _isArabic)
 
+    labelWidget = if compact: Text(
+      titleTxt,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        color: Color(0xFFE2E8F0),
+        fontSize: 11.5,
+        fontWeight: FontWeight.w600
+      )
+    ) else: Flexible(
+      child: Text(
+        titleTxt,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: Color(0xFFE2E8F0),
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600
+        )
+      )
+    )
+
     chip = Container(
       padding: EdgeInsets.symmetric(
         horizontal: 10.0,
@@ -230,27 +252,26 @@ class _QudsCircuitWorkbenchState extends State<QudsCircuitWorkbench> with Single
         children: [
           Icon(_iconForCompType(k), size: 15.0, color: color),
           SizedBox(width: 6.0),
-          Flexible(
-            child: Text(
-              titleTxt,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: Color(0xFFE2E8F0),
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600
-              )
-            )
-          )
+          labelWidget
         ]
       )
     )
 
+    feedbackChip = ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: 160.0),
+      child: chip
+    )
+
     return Draggable<CircuitComponentType>(
       data: k,
-      feedback: Material(
-        color: Colors.transparent,
-        child: Transform.scale(scale: 1.06, child: chip)
+      affinity: if compact: Axis.vertical else: Axis.horizontal,
+      dragAnchorStrategy: pointerDragAnchorStrategy,
+      feedback: Transform.translate(
+        offset: Offset(-46.0, -18.0),
+        child: Material(
+          color: Colors.transparent,
+          child: Transform.scale(scale: 1.06, child: feedbackChip)
+        )
       ),
       childWhenDragging: Opacity(opacity: 0.45, child: chip),
       child: InkWell(
@@ -307,6 +328,7 @@ class _QudsCircuitWorkbenchState extends State<QudsCircuitWorkbench> with Single
         height: 44.0,
         child: ListView.separated(
           scrollDirection: Axis.horizontal,
+          physics: AlwaysScrollableScrollPhysics(),
           padding: EdgeInsets.symmetric(horizontal: 10.0, vertical: 4.0),
           itemCount: items.length,
           separatorBuilder: (c: BuildContext, i: int) -> SizedBox(width: 6.0),
@@ -646,53 +668,66 @@ class _QudsCircuitWorkbenchState extends State<QudsCircuitWorkbench> with Single
     return IndexedStack(
       index: _mobileTab,
       children: [
-        Column(
-          children: [
-            _buildToolControls(horizontal: true),
-            Expanded(
-              child: ListView(
-                padding: EdgeInsets.fromLTRB(10.0, 4.0, 10.0, 14.0),
-                children: [
-                  InteractiveCircuitBoard(
-                    host: h,
-                    isArabic: ar,
-                    activeTool: _activeTool,
-                    placeType: _placeType,
-                    height: 330.0,
-                    onToolReset: () -> setState(() -> :
-                      _activeTool = CircuitBoardTool.select
-                      _placeType = null
-                    )
-                  ),
-                  SizedBox(height: 10.0),
-                  ComponentInspectorWidget(
-                    host: h,
-                    isArabic: ar,
-                    onSweepTriggered: () -> setState(() -> :
-                      _mobileTab = 2
-                    )
-                  ),
-                  SizedBox(height: 10.0),
-                  CalculationStepsWidget(dcResult: h.dcResult, isArabic: ar)
-                ]
+        TickerMode(
+          enabled: _mobileTab == 0,
+          child: Column(
+            children: [
+              _buildToolControls(horizontal: true),
+              Expanded(
+                child: ListView(
+                  padding: EdgeInsets.fromLTRB(10.0, 4.0, 10.0, 14.0),
+                  children: [
+                    InteractiveCircuitBoard(
+                      host: h,
+                      isArabic: ar,
+                      activeTool: _activeTool,
+                      placeType: _placeType,
+                      height: 330.0,
+                      onToolReset: () -> setState(() -> :
+                        _activeTool = CircuitBoardTool.select
+                        _placeType = null
+                      )
+                    ),
+                    SizedBox(height: 10.0),
+                    ComponentInspectorWidget(
+                      host: h,
+                      isArabic: ar,
+                      onSweepTriggered: () -> setState(() -> :
+                        _mobileTab = 2
+                      )
+                    ),
+                    SizedBox(height: 10.0),
+                    CalculationStepsWidget(dcResult: h.dcResult, isArabic: ar)
+                  ]
+                )
               )
-            )
-          ]
-        ),
-        Padding(
-          padding: EdgeInsets.all(10.0),
-          child: CircuitCodeEditorPane(
-            host: h,
-            isArabic: ar,
-            onRunCompleted: () -> :
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                duration: Duration(seconds: 2),
-                content: Text(if ar: "تم تفسير كود قدس وتحديث الدارة والمحاكاة بنجاح!" else: "Quds script executed — schematic & simulation updated!")
-              ))
+            ]
           )
         ),
-        _buildScopePane(),
-        _buildPluginHostViewPane()
+        TickerMode(
+          enabled: _mobileTab == 1,
+          child: Padding(
+            padding: EdgeInsets.all(10.0),
+            child: CircuitCodeEditorPane(
+              host: h,
+              isArabic: ar,
+              active: _mobileTab == 1,
+              onRunCompleted: () -> :
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                  duration: Duration(seconds: 2),
+                  content: Text(if ar: "تم تفسير كود قدس وتحديث الدارة والمحاكاة بنجاح!" else: "Quds script executed — schematic & simulation updated!")
+                ))
+            )
+          )
+        ),
+        TickerMode(
+          enabled: _mobileTab == 2,
+          child: _buildScopePane()
+        ),
+        TickerMode(
+          enabled: _mobileTab == 3,
+          child: _buildPluginHostViewPane()
+        )
       ]
     )
 

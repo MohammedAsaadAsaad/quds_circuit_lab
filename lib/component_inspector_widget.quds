@@ -264,11 +264,19 @@ class _ComponentInspectorWidgetState extends State<ComponentInspectorWidget>:
           min: rangeSpec.minV,
           max: rangeSpec.maxV,
           activeColor: compColor,
+          onChangeStart: (v: double) -> widget.host.pushUndoSnapshot(),
           onChanged: (v: double) -> :
             rounded = double.parse(v.toStringAsFixed(1))
             _valueCtrl.text = _fmtInspectorNum(rounded)
             nextCap = if comp.caption.endsWith(unitStr): "" else: comp.caption
-            widget.host.updateComponentVisual(copyComp(comp, value: rounded, caption: nextCap), pushUndo: false)
+            widget.host.updateComponentVisual(
+              copyComp(comp, value: rounded, caption: nextCap),
+              pushUndo: false,
+              deferHeavy: true
+            )
+            setState(() -> null)
+          ,
+          onChangeEnd: (v: double) -> widget.host.commitDeferredEdit()
         )
       ))
 
@@ -315,10 +323,16 @@ class _ComponentInspectorWidgetState extends State<ComponentInspectorWidget>:
               min: 1.0,
               max: 60.0,
               activeColor: Color(0xFF38BDF8),
-              onChanged: (f: double) -> widget.host.updateComponentVisual(
-                copyComp(comp, frequency: double.parse(f.toStringAsFixed(1))),
-                pushUndo: false
-              )
+              onChangeStart: (f: double) -> widget.host.pushUndoSnapshot(),
+              onChanged: (f: double) -> :
+                widget.host.updateComponentVisual(
+                  copyComp(comp, frequency: double.parse(f.toStringAsFixed(1))),
+                  pushUndo: false,
+                  deferHeavy: true
+                )
+                setState(() -> null)
+              ,
+              onChangeEnd: (f: double) -> widget.host.commitDeferredEdit()
             )
           )
         ]

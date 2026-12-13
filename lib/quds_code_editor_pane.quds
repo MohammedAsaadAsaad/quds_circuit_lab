@@ -49,6 +49,7 @@ class _QudsHighlightController extends TextEditingController:
 class CircuitCodeEditorPane extends StatefulWidget:
   host: QudsCircuitKernelHost required
   isArabic: bool required
+  active: bool = true
   onRunCompleted: VoidCallback? = null
 
   @override
@@ -64,6 +65,7 @@ class _CircuitCodeEditorPaneState extends State<CircuitCodeEditorPane>:
   var _dirty: bool = false
   var _lastHostSource: String = ""
   var _lastAnalyzedText: String = ""
+  var _suppressListener: bool = false
 
   @override
   initState() -> void:
@@ -74,7 +76,14 @@ class _CircuitCodeEditorPaneState extends State<CircuitCodeEditorPane>:
     _ctrl = ctrl
     ctrl.addListener(_onTextOrCursorChanged)
     widget.host.addListener(_onHostChanged)
-    _reanalyze()
+    if widget.active:
+      _reanalyze()
+
+  @override
+  didUpdateWidget(oldWidget: CircuitCodeEditorPane) -> void:
+    super.didUpdateWidget(oldWidget)
+    if not oldWidget.active and widget.active:
+      _syncFromHostAndAnalyze()
 
   @override
   dispose() -> void:
@@ -85,23 +94,33 @@ class _CircuitCodeEditorPaneState extends State<CircuitCodeEditorPane>:
       ctrl.dispose()
     super.dispose()
 
-  _onHostChanged() -> void:
+  _syncFromHostAndAnalyze() -> void:
     ctrl = _ctrl
     if ctrl == null:
       return
     if widget.host.qudsSource != _lastHostSource:
       _lastHostSource = widget.host.qudsSource
       if not _dirty or ctrl.text != _lastHostSource:
+        _suppressListener = true
         ctrl.value = TextEditingValue(
           text: _lastHostSource,
           selection: TextSelection.collapsed(offset: _lastHostSource.length)
         )
+        _suppressListener = false
         _dirty = false
-        _reanalyze()
+    if ctrl.text != _lastAnalyzedText or _analysis == null:
+      _reanalyze()
+
+  _onHostChanged() -> void:
+    if not widget.active:
+      return
+    _syncFromHostAndAnalyze()
     if mounted:
       setState(() -> null)
 
   _onTextOrCursorChanged() -> void:
+    if _suppressListener:
+      return
     ctrl = _ctrl
     eng = _engine
     if ctrl == null or eng == null:
@@ -109,6 +128,8 @@ class _CircuitCodeEditorPaneState extends State<CircuitCodeEditorPane>:
     txt = ctrl.text
     if txt != _lastHostSource:
       _dirty = true
+    if not widget.active:
+      return
     if txt != _lastAnalyzedText:
       _reanalyze()
     offset = ctrl.selection.baseOffset

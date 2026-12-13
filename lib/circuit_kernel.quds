@@ -43,6 +43,8 @@ class QudsCircuitKernelHost extends ChangeNotifier:
   _redoStack: List<CircuitDocument> = []
   var _inScriptRun: bool = false
   var _pendingExternalNotify: bool = false
+  var _pendingDeferredEdit: bool = false
+  boardNotifier: ValueNotifier<int> = ValueNotifier<int>(0)
 
   init():
     _kernel = _buildKernel()
@@ -110,6 +112,14 @@ class QudsCircuitKernelHost extends ChangeNotifier:
 
   exportSchemaJson() -> String = kernel.toSchema().toJsonString()
 
+  _bumpBoard() -> void:
+    boardNotifier.value = boardNotifier.value + 1
+
+  @override
+  notifyListeners() -> void:
+    _bumpBoard()
+    super.notifyListeners()
+
   setSimulationRunning(running: bool) -> void:
     if _simulationRunning == running:
       return
@@ -134,11 +144,18 @@ class QudsCircuitKernelHost extends ChangeNotifier:
     _showCurrents = value
     notifyListeners()
 
-  selectComponent(id: String?) -> void:
+  selectComponent(id: String?, deferNotify: bool = false) -> void:
     if _selectedComponentId == id:
       return
     _selectedComponentId = id
-    notifyListeners()
+    if deferNotify:
+      _pendingDeferredEdit = true
+      _bumpBoard()
+    else:
+      notifyListeners()
+
+  pushUndoSnapshot() -> void:
+    _pushUndo()
 
   _pushUndo() -> void:
     _undoStack.add(document.clone())
@@ -189,25 +206,42 @@ class QudsCircuitKernelHost extends ChangeNotifier:
     _recomputeAfterVisualEdit()
     return comp
 
-  updateComponentVisual(updated: CircuitComponent, pushUndo: bool = true) -> void:
+  updateComponentVisual(
+    updated: CircuitComponent,
+    pushUndo: bool = true,
+    deferHeavy: bool = false
+  ) -> void:
     if pushUndo:
       _pushUndo()
     document.upsert(updated)
-    _recomputeAfterVisualEdit()
+    if deferHeavy:
+      _recomputeFastDragEdit()
+    else:
+      _recomputeAfterVisualEdit()
 
-  moveComponentVisual(id: String, dx: int, dy: int, pushUndo: bool = true) -> void:
+  moveComponentVisual(
+    id: String,
+    dx: int,
+    dy: int,
+    pushUndo: bool = true,
+    deferHeavy: bool = false
+  ) -> void:
     if dx == 0 and dy == 0:
       return
     if pushUndo:
       _pushUndo()
     if document.moveBy(id, dx, dy):
-      _recomputeAfterVisualEdit()
+      if deferHeavy:
+        _recomputeFastDragEdit()
+      else:
+        _recomputeAfterVisualEdit()
 
   moveTerminalVisual(
     id: String,
     isFirstTerminal: bool required,
     target: GridPoint required,
-    pushUndo: bool = true
+    pushUndo: bool = true,
+    deferHeavy: bool = false
   ) -> void:
     comp = document.byId(id)
     if comp == null:
@@ -218,7 +252,10 @@ class QudsCircuitKernelHost extends ChangeNotifier:
       if pushUndo:
         _pushUndo()
       document.upsert(copyComp(comp, p1: target, p2: target))
-      _recomputeAfterVisualEdit()
+      if deferHeavy:
+        _recomputeFastDragEdit()
+      else:
+        _recomputeAfterVisualEdit()
       return
     other = if isFirstTerminal: comp.p2 else: comp.p1
     if target == other:
@@ -230,7 +267,10 @@ class QudsCircuitKernelHost extends ChangeNotifier:
       _pushUndo()
     nextComp = if isFirstTerminal: copyComp(comp, p1: target) else: copyComp(comp, p2: target)
     document.upsert(nextComp)
-    _recomputeAfterVisualEdit()
+    if deferHeavy:
+      _recomputeFastDragEdit()
+    else:
+      _recomputeAfterVisualEdit()
 
   toggleSwitchVisual(id: String) -> void:
     comp = document.byId(id)
@@ -277,7 +317,22 @@ class QudsCircuitKernelHost extends ChangeNotifier:
     _qudsSource = document.toQudsSource()
     notifyListeners()
 
+  _recomputeFastDragEdit() -> void:
+    _solveDcInternal(buildSteps: false, updateHandle: false)
+    _pendingDeferredEdit = true
+    _bumpBoard()
+
+  commitDeferredEdit() -> void:
+    if not _pendingDeferredEdit:
+      return
+    _pendingDeferredEdit = false
+    _solveDcInternal(buildSteps: true, updateHandle: true)
+    _solveTransientInternalIfRelevant()
+    _qudsSource = document.toQudsSource()
+    notifyListeners()
+
   _recomputeAfterVisualEdit() -> void:
+    _pendingDeferredEdit = false
     _solveDcInternal()
     _solveTransientInternalIfRelevant()
     _qudsSource = document.toQudsSource()
@@ -390,9 +445,11 @@ class QudsCircuitKernelHost extends ChangeNotifier:
     _lastSweepHandle = kernel.handles.put<CircuitSweepResult>("CircuitSweep", sw, meta: meta)
     notifyListeners()
 
-  _solveDcInternal() -> void:
-    res = _solver.solveDc(document)
+  _solveDcInternal(buildSteps: bool = true, updateHandle: bool = true) -> void:
+    res = _solver.solveDc(document, buildSteps: buildSteps)
     _dcResult = res
+    if not updateHandle:
+      return
     if _lastDcHandle != null:
       kernel.handles.release(_lastDcHandle)
     meta = Map<String, Object?>()
@@ -470,7 +527,7 @@ class QudsCircuitKernelHost extends ChangeNotifier:
   _buildKernel() -> QudsKernel:
     b = QudsKernelBuilder(
       "quds_circuit_lab",
-      version: "1.1.0",
+      version: "1.1.1",
       description: "Standalone electrical circuit SPICE/MNA simulation & interactive schematic workbench kernel written 100% in Quds."
     )
 
@@ -922,6 +979,7 @@ class QudsCircuitKernelHost extends ChangeNotifier:
 
   @override
   dispose() -> void:
+    boardNotifier.dispose()
     if _kernel != null:
       _kernel!.dispose()
     super.dispose()
