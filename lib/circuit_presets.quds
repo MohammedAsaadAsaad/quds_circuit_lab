@@ -237,6 +237,56 @@ nsteps = sw["steps"]
 print "At R_load = 5Ω: P_load = {pload} W | I = {it} A"
 print "Sweep points computed: {nsteps}"
 """
+    ),
+    CircuitPreset(
+      id: "wire_physics_lab",
+      titleAr: "مختبر فيزياء الأسلاك (نحاس / ألمنيوم / نيكروم)",
+      titleEn: "Physical Wire Lab (Copper / Aluminum / Nichrome)",
+      subtitleAr: "مقارنة المساحة والمقاومة النوعية والطول والحرارة R = ρ·L/A",
+      subtitleEn: "Compare material resistivity ρ, cross-section A, length L & temperature T",
+      badge: "R = ρL/A",
+      source: r"""# Real Physical Conductors — Pouillet's Law: R(T) = ρ₂₀·[1 + α(T - 20°C)]·(L / A)
+# Tap any wire to change material, cross-section (mm²), length (m), resistivity (ρ) or temperature!
+use host:circuit as c
+
+c.clear()
+c.title("PHYSICAL WIRE CONDUCTIVITY LAB", subtitle: "Same 10m cable length — Copper vs Aluminum vs Nichrome")
+
+c.node("A", 2, 2)
+c.node("B", 6, 2)
+c.node("T1", 9, 2)
+c.node("T2", 12, 2)
+c.node("T3", 15, 2)
+c.node("B1", 9, 7)
+c.node("B2", 12, 7)
+c.node("B3", 15, 7)
+c.node("G", 2, 7)
+
+c.battery("V1", "A", "G", voltage: 10.0, color: "#22D3EE")
+c.resistor("R_lim", "A", "B", ohms: 5.0, label: "5Ω Lim", color: "#34D399")
+c.wire("B", "T1", id: "W_top1", areaMm2: 6.0)
+c.wire("T1", "T2", id: "W_top2", areaMm2: 6.0)
+c.wire("T2", "T3", id: "W_top3", areaMm2: 6.0)
+
+# Three parallel 10m conductors with different materials & cross-sections:
+c.wire("T1", "B1", id: "W_Cu", material: "copper", areaMm2: 1.5, lengthM: 10.0, label: "Cu 1.5mm²", color: "#38BDF8", probed: true)
+c.wire("T2", "B2", id: "W_Al", material: "aluminum", areaMm2: 1.5, lengthM: 10.0, label: "Al 1.5mm²", color: "#94A3B8", probed: true)
+c.wire("T3", "B3", id: "W_NiCr", material: "nichrome", areaMm2: 1.5, lengthM: 10.0, label: "NiCr 1.5mm²", color: "#FB923C", probed: true)
+
+c.wire("B3", "B2", id: "W_bot3", areaMm2: 6.0)
+c.wire("B2", "B1", id: "W_bot2", areaMm2: 6.0)
+c.wire("B1", "G", id: "W_bot1", areaMm2: 6.0)
+c.ground("G", id: "GND1")
+
+res = c.solve()
+iCu = c.currentOf("W_Cu")
+iAl = c.currentOf("W_Al")
+iNi = c.currentOf("W_NiCr")
+rCu = c.wireResistance("W_Cu")
+rAl = c.wireResistance("W_Al")
+rNi = c.wireResistance("W_NiCr")
+print "Copper: R={rCu}Ω, I={iCu}A | Aluminum: R={rAl}Ω, I={iAl}A | Nichrome: R={rNi}Ω, I={iNi}A"
+"""
     )
   ]
 

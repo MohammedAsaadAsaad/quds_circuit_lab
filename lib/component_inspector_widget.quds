@@ -60,12 +60,18 @@ class ComponentInspectorWidget extends StatefulWidget:
 class _ComponentInspectorWidgetState extends State<ComponentInspectorWidget>:
   _valueCtrl: TextEditingController = TextEditingController()
   _labelCtrl: TextEditingController = TextEditingController()
+  _areaCtrl: TextEditingController = TextEditingController()
+  _lengthCtrl: TextEditingController = TextEditingController()
+  _rhoCtrl: TextEditingController = TextEditingController()
   var _lastBoundId: String? = null
 
   @override
   dispose() -> void:
     _valueCtrl.dispose()
     _labelCtrl.dispose()
+    _areaCtrl.dispose()
+    _lengthCtrl.dispose()
+    _rhoCtrl.dispose()
     super.dispose()
 
   _syncControllers(comp: CircuitComponent?) -> void:
@@ -76,6 +82,9 @@ class _ComponentInspectorWidgetState extends State<ComponentInspectorWidget>:
       _lastBoundId = comp.id
       _valueCtrl.text = _fmtInspectorNum(comp.value)
       _labelCtrl.text = comp.caption
+      _areaCtrl.text = _fmtInspectorNum(comp.wireAreaMm2)
+      _lengthCtrl.text = _fmtInspectorNum(compWireEffectiveLengthM(comp))
+      _rhoCtrl.text = (comp.wireResistivity * 1e8).toStringAsFixed(2)
 
   @override
   build(context: BuildContext) -> Widget:
@@ -97,7 +106,7 @@ class _ComponentInspectorWidgetState extends State<ComponentInspectorWidget>:
             SizedBox(width: 10.0),
             Expanded(
               child: Text(
-                if ar: "انقر على أي عنصر في الدارة لتعديل قيمته أو لونه أو اتجاهه، أو اسحب أطرافه لتوصيله." else: "Tap any component on the schematic to edit its value, color, or orientation, or drag its endpoints.",
+                if ar: "انقر على أي عنصر أو سلك في الدارة لتعديل قيمته أو مادته ومساحة مقطعه ومقاومته النوعية، أو اسحب أطرافه لتوصيله." else: "Tap any component or wire on the schematic to edit its value, material, cross-section, resistivity, or drag its endpoints.",
                 style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.0)
               )
             )
@@ -156,29 +165,380 @@ class _ComponentInspectorWidgetState extends State<ComponentInspectorWidget>:
     ]
 
     if sol != null:
+      var badges: List<Widget> = [
+        _TelemetryBadge(
+          caption: "I",
+          val: fmtAmpsAdaptive(sol.current),
+          color: Color(0xFF34D399)
+        ),
+        _TelemetryBadge(
+          caption: "ΔV",
+          val: fmtVoltsAdaptive(sol.voltageDrop),
+          color: Color(0xFF38BDF8)
+        ),
+        _TelemetryBadge(
+          caption: "P",
+          val: fmtPowerAdaptive(sol.power),
+          color: Color(0xFFFBBF24)
+        )
+      ]
+      if comp.kind == CircuitComponentType.wire:
+        rWire = compWireResistance(comp)
+        jDensity = sol.current.abs() / math.max<double>(0.01, comp.wireAreaMm2)
+        jHot = jDensity > 10.0
+        diam = compWireDiameterMm(comp.wireAreaMm2)
+        awg = compWireApproxAwg(comp.wireAreaMm2)
+        badges.add(_TelemetryBadge(
+          caption: "R",
+          val: fmtOhmsAdaptive(rWire),
+          color: Color(0xFFA78BFA)
+        ))
+        badges.add(_TelemetryBadge(
+          caption: "J",
+          val: "{jDensity.toStringAsFixed(2)} A/mm²",
+          color: if jHot: Color(0xFFFB7185) else: Color(0xFF2DD4BF)
+        ))
+        badges.add(_TelemetryBadge(
+          caption: "Ø",
+          val: "{diam.toStringAsFixed(2)}mm (~AWG {awg})",
+          color: Color(0xFF94A3B8)
+        ))
       colChildren.add(SizedBox(height: 8.0))
       colChildren.add(Directionality(
         textDirection: TextDirection.ltr,
         child: Wrap(
-          spacing: 8.0,
+          spacing: 6.0,
           runSpacing: 4.0,
+          children: badges
+        )
+      ))
+
+    if comp.kind == CircuitComponentType.wire:
+      rComputed = compWireResistance(comp)
+      effLenM = compWireEffectiveLengthM(comp)
+      rhoEff = compWireEffectiveResistivity(comp)
+      colChildren.add(SizedBox(height: 10.0))
+      colChildren.add(Text(
+        if ar: "المادة والمقاومة النوعية (ρ)" else: "Conductor Material & Resistivity (ρ)",
+        style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 11.5, fontWeight: FontWeight.w700)
+      ))
+      colChildren.add(SizedBox(height: 6.0))
+      var matChips: List<Widget> = []
+      for m in wireMaterialCatalog():
+        spec = m
+        activeMat = comp.wireMaterial == spec.id
+        matChips.add(InkWell(
+          key: Key("wire_mat_{spec.id}"),
+          onTap: () -> :
+            nextRho = if spec.id == "custom": comp.wireResistivity else: spec.resistivity
+            nextAlpha = if spec.id == "custom": comp.wireTempCoeff else: spec.tempCoeff
+            _rhoCtrl.text = (nextRho * 1e8).toStringAsFixed(2)
+            widget.host.updateComponentVisual(copyComp(
+              comp,
+              wireMaterial: spec.id,
+              wireResistivity: nextRho,
+              wireTempCoeff: nextAlpha,
+              colorHex: spec.colorHex
+            ))
+          ,
+          borderRadius: BorderRadius.circular(7.0),
+          child: Container(
+            padding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
+            decoration: BoxDecoration(
+              color: if activeMat: Color(0xFF0EA5E9) else: Color(0xFF1E293B),
+              borderRadius: BorderRadius.circular(7.0),
+              border: Border.all(
+                color: if activeMat: Color(0xFF7DD3FC) else: Color(0xFF334155)
+              )
+            ),
+            child: Text(
+              if ar: spec.titleAr else: spec.titleEn,
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 10.5,
+                fontWeight: if activeMat: FontWeight.w700 else: FontWeight.w500
+              )
+            )
+          )
+        ))
+      colChildren.add(Wrap(spacing: 5.0, runSpacing: 5.0, children: matChips))
+
+      # Resistivity ρ input (in ×10⁻⁸ Ω·m)
+      colChildren.add(SizedBox(height: 9.0))
+      colChildren.add(Row(
+        children: [
+          Text(
+            if ar: "المقاومة النوعية ρ (×10⁻⁸ Ω·m)" else: "Resistivity ρ (×10⁻⁸ Ω·m)",
+            style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 11.5, fontWeight: FontWeight.w600)
+          ),
+          Spacer(),
+          SizedBox(
+            width: 92.0,
+            height: 30.0,
+            child: TextField(
+              key: Key("wire_rho_input"),
+              controller: _rhoCtrl,
+              keyboardType: TextInputType.numberWithOptions(decimal: true),
+              style: TextStyle(color: Colors.white, fontSize: 12.0, fontFamily: "JetBrainsMono"),
+              decoration: InputDecoration(
+                contentPadding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
+                filled: true,
+                fillColor: Color(0xFF0D141C),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8.0),
+                  borderSide: BorderSide(color: Color(0xFF334155))
+                )
+              ),
+              onSubmitted: (raw: String) -> :
+                parsed = double.tryParse(raw.trim())
+                if parsed != null and parsed > 0.0:
+                  widget.host.updateComponentVisual(copyComp(
+                    comp,
+                    wireMaterial: "custom",
+                    wireResistivity: parsed * 1e-8
+                  ))
+            )
+          )
+        ]
+      ))
+
+      # Cross-sectional area A (mm²)
+      colChildren.add(SizedBox(height: 8.0))
+      colChildren.add(Row(
+        children: [
+          Text(
+            if ar: "مساحة المقطع A (mm²)" else: "Cross-Section A (mm²)",
+            style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 11.5, fontWeight: FontWeight.w600)
+          ),
+          Spacer(),
+          SizedBox(
+            width: 82.0,
+            height: 30.0,
+            child: TextField(
+              key: Key("wire_area_input"),
+              controller: _areaCtrl,
+              keyboardType: TextInputType.numberWithOptions(decimal: true),
+              style: TextStyle(color: Colors.white, fontSize: 12.0, fontFamily: "JetBrainsMono"),
+              decoration: InputDecoration(
+                contentPadding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
+                filled: true,
+                fillColor: Color(0xFF0D141C),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8.0),
+                  borderSide: BorderSide(color: Color(0xFF334155))
+                )
+              ),
+              onSubmitted: (raw: String) -> :
+                parsed = double.tryParse(raw.trim())
+                if parsed != null and parsed >= 0.01:
+                  widget.host.updateComponentVisual(copyComp(comp, wireAreaMm2: parsed))
+            )
+          )
+        ]
+      ))
+      colChildren.add(SliderTheme(
+        data: SliderTheme.of(context).copyWith(
+          trackHeight: 3.0,
+          thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7.0)
+        ),
+        child: Slider(
+          key: Key("wire_area_slider"),
+          value: comp.wireAreaMm2.clamp(0.05, 16.0).toDouble(),
+          min: 0.05,
+          max: 16.0,
+          activeColor: Color(0xFF2DD4BF),
+          onChangeStart: (v: double) -> widget.host.pushUndoSnapshot(),
+          onChanged: (v: double) -> :
+            rounded = double.parse(v.toStringAsFixed(2))
+            _areaCtrl.text = _fmtInspectorNum(rounded)
+            widget.host.updateComponentVisual(
+              copyComp(comp, wireAreaMm2: rounded),
+              pushUndo: false,
+              deferHeavy: true
+            )
+            setState(() -> null)
+          ,
+          onChangeEnd: (v: double) -> widget.host.commitDeferredEdit()
+        )
+      ))
+      var areaChips: List<Widget> = []
+      for aPreset in [0.1, 0.5, 1.5, 2.5, 4.0, 6.0, 10.0]:
+        aVal = aPreset
+        isMatch = (comp.wireAreaMm2 - aVal).abs() < 1e-4
+        areaChips.add(InkWell(
+          onTap: () -> :
+            _areaCtrl.text = _fmtInspectorNum(aVal)
+            widget.host.updateComponentVisual(copyComp(comp, wireAreaMm2: aVal))
+          ,
+          borderRadius: BorderRadius.circular(6.0),
+          child: Container(
+            padding: EdgeInsets.symmetric(horizontal: 7.0, vertical: 3.0),
+            decoration: BoxDecoration(
+              color: if isMatch: Color(0xFF0EA5E9) else: Color(0xFF1E293B),
+              borderRadius: BorderRadius.circular(6.0)
+            ),
+            child: Text(
+              "{_fmtInspectorNum(aVal)}mm²",
+              style: TextStyle(color: Colors.white, fontSize: 10.2, fontFamily: "JetBrainsMono")
+            )
+          )
+        ))
+      colChildren.add(Wrap(spacing: 5.0, runSpacing: 4.0, children: areaChips))
+
+      # Wire Length L (auto from schematic geometry OR manual meters)
+      colChildren.add(SizedBox(height: 8.0))
+      colChildren.add(Row(
+        children: [
+          Expanded(
+            child: Text(
+              if ar: "طول تلقائي من الرسم ({effLenM.toStringAsFixed(3)} m)" else: "Auto length from schematic ({effLenM.toStringAsFixed(3)} m)",
+              style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 11.5, fontWeight: FontWeight.w600)
+            )
+          ),
+          Switch(
+            key: Key("wire_auto_length_switch"),
+            value: comp.wireAutoLength,
+            activeThumbColor: Color(0xFF38BDF8),
+            onChanged: (autoVal: bool) -> :
+              nextLen = if not autoVal: effLenM else: comp.wireLengthM
+              _lengthCtrl.text = _fmtInspectorNum(nextLen)
+              widget.host.updateComponentVisual(copyComp(
+                comp,
+                wireAutoLength: autoVal,
+                wireLengthM: nextLen
+              ))
+          )
+        ]
+      ))
+      if not comp.wireAutoLength:
+        colChildren.add(Row(
           children: [
-            _TelemetryBadge(
-              caption: "I",
-              val: "{sol.current.abs().toStringAsFixed(3)} A",
-              color: Color(0xFF34D399)
+            Text(
+              if ar: "الطول اليدوي L (m)" else: "Manual Length L (m)",
+              style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 11.5, fontWeight: FontWeight.w600)
             ),
-            _TelemetryBadge(
-              caption: "ΔV",
-              val: "{sol.voltageDrop.toStringAsFixed(2)} V",
-              color: Color(0xFF38BDF8)
-            ),
-            _TelemetryBadge(
-              caption: "P",
-              val: "{sol.power.abs().toStringAsFixed(2)} W",
-              color: Color(0xFFFBBF24)
+            Spacer(),
+            SizedBox(
+              width: 82.0,
+              height: 30.0,
+              child: TextField(
+                key: Key("wire_length_input"),
+                controller: _lengthCtrl,
+                keyboardType: TextInputType.numberWithOptions(decimal: true),
+                style: TextStyle(color: Colors.white, fontSize: 12.0, fontFamily: "JetBrainsMono"),
+                decoration: InputDecoration(
+                  contentPadding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
+                  filled: true,
+                  fillColor: Color(0xFF0D141C),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8.0),
+                    borderSide: BorderSide(color: Color(0xFF334155))
+                  )
+                ),
+                onSubmitted: (raw: String) -> :
+                  parsed = double.tryParse(raw.trim())
+                  if parsed != null and parsed >= 0.001:
+                    widget.host.updateComponentVisual(copyComp(comp, wireLengthM: parsed, wireAutoLength: false))
+              )
             )
           ]
+        ))
+        colChildren.add(SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            trackHeight: 3.0,
+            thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7.0)
+          ),
+          child: Slider(
+            value: comp.wireLengthM.clamp(0.05, 100.0).toDouble(),
+            min: 0.05,
+            max: 100.0,
+            activeColor: Color(0xFF38BDF8),
+            onChangeStart: (v: double) -> widget.host.pushUndoSnapshot(),
+            onChanged: (v: double) -> :
+              rounded = double.parse(v.toStringAsFixed(2))
+              _lengthCtrl.text = _fmtInspectorNum(rounded)
+              widget.host.updateComponentVisual(
+                copyComp(comp, wireLengthM: rounded, wireAutoLength: false),
+                pushUndo: false,
+                deferHeavy: true
+              )
+              setState(() -> null)
+            ,
+            onChangeEnd: (v: double) -> widget.host.commitDeferredEdit()
+          )
+        ))
+        var lenChips: List<Widget> = []
+        for lPreset in [0.5, 1.0, 5.0, 10.0, 50.0, 100.0]:
+          lVal = lPreset
+          isMatch = (comp.wireLengthM - lVal).abs() < 1e-4
+          lenChips.add(InkWell(
+            onTap: () -> :
+              _lengthCtrl.text = _fmtInspectorNum(lVal)
+              widget.host.updateComponentVisual(copyComp(comp, wireLengthM: lVal, wireAutoLength: false))
+            ,
+            borderRadius: BorderRadius.circular(6.0),
+            child: Container(
+              padding: EdgeInsets.symmetric(horizontal: 7.0, vertical: 3.0),
+              decoration: BoxDecoration(
+                color: if isMatch: Color(0xFF0EA5E9) else: Color(0xFF1E293B),
+                borderRadius: BorderRadius.circular(6.0)
+              ),
+              child: Text(
+                "{_fmtInspectorNum(lVal)}m",
+                style: TextStyle(color: Colors.white, fontSize: 10.2, fontFamily: "JetBrainsMono")
+              )
+            )
+          ))
+        colChildren.add(Wrap(spacing: 5.0, runSpacing: 4.0, children: lenChips))
+
+      # Temperature T (°C) & Pouillet Law Formula Card
+      colChildren.add(SizedBox(height: 6.0))
+      colChildren.add(Row(
+        children: [
+          Text(
+            if ar: "درجة الحرارة T: {comp.wireTempC.round()}°C" else: "Temp T: {comp.wireTempC.round()}°C",
+            style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 11.5, fontWeight: FontWeight.w600)
+          ),
+          Expanded(
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 3.0,
+                thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7.0)
+              ),
+              child: Slider(
+                key: Key("wire_temp_slider"),
+                value: comp.wireTempC.clamp(-40.0, 250.0).toDouble(),
+                min: -40.0,
+                max: 250.0,
+                activeColor: Color(0xFFFB923C),
+                onChangeStart: (t: double) -> widget.host.pushUndoSnapshot(),
+                onChanged: (t: double) -> :
+                  widget.host.updateComponentVisual(
+                    copyComp(comp, wireTempC: t.roundToDouble()),
+                    pushUndo: false,
+                    deferHeavy: true
+                  )
+                  setState(() -> null)
+                ,
+                onChangeEnd: (t: double) -> widget.host.commitDeferredEdit()
+              )
+            )
+          )
+        ]
+      ))
+      colChildren.add(Directionality(
+        textDirection: TextDirection.ltr,
+        child: Container(
+          padding: EdgeInsets.symmetric(horizontal: 9.0, vertical: 6.0),
+          decoration: BoxDecoration(
+            color: Color(0xFF0D141C),
+            borderRadius: BorderRadius.circular(8.0),
+            border: Border.all(color: Color(0xFF1E293B))
+          ),
+          child: Text(
+            "R(T) = ρ(T)·L/A = {(rhoEff * 1e8).toStringAsFixed(2)}×10⁻⁸ × {effLenM.toStringAsFixed(2)}m / {_fmtInspectorNum(comp.wireAreaMm2)}mm² = {fmtOhmsAdaptive(rComputed)}",
+            style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5, fontFamily: "JetBrainsMono")
+          )
         )
       ))
 
@@ -389,7 +749,7 @@ class _ComponentInspectorWidgetState extends State<ComponentInspectorWidget>:
       )
     ]
 
-    if comp.kind != CircuitComponentType.ground and comp.kind != CircuitComponentType.wire:
+    if comp.kind != CircuitComponentType.ground:
       bottomRow.add(Tooltip(
         message: if ar: "عرض في راسم الإشارة" else: "Probe on Oscilloscope",
         child: InkWell(

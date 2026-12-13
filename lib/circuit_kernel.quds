@@ -1,4 +1,5 @@
 # النواة المستقلة لمختبر قدس للدارات الكهربائية (QudsKernel + host:circuit + host:circuit_ui + مفسر قدس الحي) — 100% قدس
+use dart:math as math
 use package:flutter/foundation.dart
 use package:quds/editor_engine.dart
 use package:quds/interpreter.dart
@@ -665,19 +666,56 @@ class QudsCircuitKernelHost extends ChangeNotifier:
             p1 = _requirePoint(named["from"] ?? (if pos.isNotEmpty: pos[0] else: null), "wire", "from")
             p2 = _requirePoint(named["to"] ?? (if pos.length > 1: pos[1] else: null), "wire", "to")
             id = "{named['id'] ?? document.nextIdFor(CircuitComponentType.wire)}"
+            rawMat = named["material"]
+            rawRho = named["resistivity"] ?? named["rho"]
+            matId = if rawMat != null: "{rawMat}".trim().toLowerCase() else: (if rawRho != null: "custom" else: wireDefaultMaterial())
+            matSpec = wireMaterialById(matId)
+            rho = if rawRho != null: _asDouble(rawRho, matSpec.resistivity) else: matSpec.resistivity
+            alpha = if named["alpha"] != null: _asDouble(named["alpha"], matSpec.tempCoeff) else: matSpec.tempCoeff
+            areaMm2 = math.max<double>(0.01, _asDouble(named["areaMm2"] ?? named["area"], wireDefaultAreaMm2()))
+            rawLen = named["lengthM"] ?? named["length"]
+            autoLen = if named["autoLength"] is bool: (named["autoLength"] as bool) else: (rawLen == null)
+            lenM = if rawLen != null: math.max<double>(1e-4, _asDouble(rawLen, 0.1)) else: (math.max<double>(0.25, p1.distanceTo(p2)) * wireDefaultMetersPerGrid())
+            tempC = _asDouble(named["tempC"] ?? named["temp"], wireDefaultTempC())
+            cap = if named["label"] != null: "{named['label']}" else: ""
+            probed = named["probed"] == true
+            col = if named["color"] != null: "{named['color']}" else: matSpec.colorHex
             document.upsert(CircuitComponent(
               id: id,
               kind: CircuitComponentType.wire,
               p1: p1,
               p2: p2,
               value: 0.0,
-              colorHex: "{named['color'] ?? compDefaultColorHex(CircuitComponentType.wire)}"
+              caption: cap,
+              colorHex: col,
+              probed: probed,
+              wireMaterial: matSpec.id,
+              wireResistivity: rho,
+              wireTempCoeff: alpha,
+              wireAreaMm2: areaMm2,
+              wireLengthM: lenM,
+              wireAutoLength: autoLen,
+              wireTempC: tempC
             ))
             return id
           ,
           capability: "circuit.sim",
-          signature: r"wire(from: any, to: any, {id?: String, color?: String}) -> String",
-          documentation: "Connects two schematic points with a low-resistance wire carrying animated current."
+          signature: r"wire(from: any, to: any, {id?: String, material?: String, areaMm2?: double, lengthM?: double, autoLength?: bool, resistivity?: double, tempC?: double, alpha?: double, label?: String, color?: String, probed?: bool}) -> String",
+          documentation: "Connects two schematic points with a physical conductor governed by R(T) = ρ₂₀·[1 + α(T-20°C)]·(L/A)."
+        )
+
+        mod.function(
+          "wireResistance",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            id = "{named['id'] ?? (if pos.isNotEmpty: pos[0] else: '')}"
+            comp = document.byId(id)
+            if comp == null or comp.kind != CircuitComponentType.wire:
+              return 0.0
+            return compWireResistance(comp)
+          ,
+          capability: "circuit.sim",
+          signature: r"wireResistance(id: String) -> double",
+          documentation: "Returns the computed physical resistance R(T) in Ohms for a wire component."
         )
 
         mod.function(

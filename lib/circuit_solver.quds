@@ -727,7 +727,8 @@ class CircuitSolver:
       if c.kind == CircuitComponentType.ground:
         continue
       else if c.kind == CircuitComponentType.wire:
-        stampConductance(n1, n2, 1.0 / _wireResistance)
+        rWire = compWireResistance(c)
+        stampConductance(n1, n2, 1.0 / rWire)
       else if c.kind == CircuitComponentType.resistor or c.kind == CircuitComponentType.lamp:
         r = math.max<double>(1e-4, c.value.abs())
         stampConductance(n1, n2, 1.0 / r)
@@ -827,7 +828,7 @@ class CircuitSolver:
         else if c.kind == CircuitComponentType.diode or c.kind == CircuitComponentType.led or c.kind == CircuitComponentType.currentSource:
           conducting = false
       else if c.kind == CircuitComponentType.wire:
-        current = dv / _wireResistance
+        current = dv / compWireResistance(c)
       else if c.kind == CircuitComponentType.resistor or c.kind == CircuitComponentType.lamp:
         current = dv / math.max<double>(1e-4, c.value.abs())
       else if c.kind == CircuitComponentType.switchComp:
@@ -884,7 +885,7 @@ class CircuitSolver:
 
     uf = _UnionFind(topo.netCount)
     for c in doc.components:
-      if c.kind == CircuitComponentType.wire:
+      if c.kind == CircuitComponentType.wire and compWireResistance(c) < 0.05:
         uf.union(topo.netOf(c.p1), topo.netOf(c.p2))
 
     rootLabels = Map<int, String>()
@@ -919,12 +920,13 @@ class CircuitSolver:
           else if r2 == root and r1 != root:
             currentOffset -= c.value
           continue
-        if c.kind != CircuitComponentType.resistor and c.kind != CircuitComponentType.lamp:
+        isResistiveWire = c.kind == CircuitComponentType.wire and compWireResistance(c) >= 0.05
+        if c.kind != CircuitComponentType.resistor and c.kind != CircuitComponentType.lamp and not isResistiveWire:
           continue
         if r1 != root and r2 != root:
           continue
         other = if r1 == root: r2 else: r1
-        rText = _fmtCompact(c.value)
+        rText = if isResistiveWire: _fmtCompact(compWireResistance(c)) else: _fmtCompact(c.value)
         if other == gndRoot:
           terms.add("(V_{nodeName})/{rText}")
         else if sourceRoots.contains(other):
@@ -967,10 +969,20 @@ class CircuitSolver:
 
     var branchEqs: List<CalculationEquation> = []
     for c in doc.components:
-      if c.kind == CircuitComponentType.wire or c.kind == CircuitComponentType.ground or c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+      if c.kind == CircuitComponentType.ground or c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
         continue
       b = branches[c.id]
       if b == null:
+        continue
+      if c.kind == CircuitComponentType.wire:
+        rW = compWireResistance(c)
+        if rW >= 0.05 or compWireHasCustomPhysics(c):
+          lStr = _fmtCompact(compWireEffectiveLengthM(c))
+          aStr = _fmtCompact(c.wireAreaMm2)
+          branchEqs.add(CalculationEquation(
+            expression: "I({c.displayName}) = {fmtVoltsAdaptive(b.voltageDrop.abs())} / {fmtOhmsAdaptive(rW)} = {fmtAmpsAdaptive(b.current.abs())}  [{wireMaterialTitle(c.wireMaterial, false)}, L={lStr}m, A={aStr}mm²]",
+            colorHex: c.colorHex
+          ))
         continue
       if c.kind == CircuitComponentType.resistor or c.kind == CircuitComponentType.lamp:
         branchEqs.add(CalculationEquation(

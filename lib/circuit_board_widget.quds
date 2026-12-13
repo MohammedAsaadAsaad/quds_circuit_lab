@@ -855,11 +855,20 @@ class _CircuitBoardPainter extends CustomPainter:
     canvas.rotate(angle)
 
     leadPaint = Paint()
-    leadPaint.color = if isSelected: Color(0xFF38BDF8) else: Color(0xFFCBD5E1)
-    leadPaint.strokeWidth = if c.kind == CircuitComponentType.wire: 2.4 else: 2.1
+    leadPaint.color = if isSelected: Color(0xFF38BDF8) else: (if c.kind == CircuitComponentType.wire: baseColor else: Color(0xFFCBD5E1))
+    leadPaint.strokeWidth = if c.kind == CircuitComponentType.wire: (1.4 + math.sqrt(math.max<double>(0.05, c.wireAreaMm2)).clamp(0.25, 3.4) * 0.72).clamp(1.6, 5.2).toDouble() else: 2.1
     leadPaint.strokeCap = StrokeCap.round
 
     if c.kind == CircuitComponentType.wire:
+      jDensity = absI / math.max<double>(0.01, c.wireAreaMm2)
+      wPower = if sol != null: sol.power.abs() else: 0.0
+      if jDensity > 10.0 or wPower > 0.35:
+        heatIntensity = math.max<double>((jDensity - 10.0) / 25.0, wPower / 4.0).clamp(0.18, 0.72).toDouble()
+        heatP = Paint()
+        heatP.color = Color(0xFFF97316).withValues(alpha: heatIntensity)
+        heatP.strokeWidth = leadPaint.strokeWidth + 6.5
+        heatP.strokeCap = StrokeCap.round
+        canvas.drawLine(Offset.zero, Offset(len, 0.0), heatP)
       canvas.drawLine(Offset.zero, Offset(len, 0.0), leadPaint)
     else if c.kind == CircuitComponentType.resistor:
       _drawResistor(canvas, len, baseColor, leadPaint, absI)
@@ -1213,6 +1222,13 @@ class _CircuitBoardPainter extends CustomPainter:
       valLabel = if c.caption.isNotEmpty: c.caption else: c.formattedValue
       valPos = Offset(mid.dx - nx * 22.0, mid.dy - ny * 22.0)
       _paintCenteredText(canvas, valLabel, valPos, color: baseColor, size: 11.5, bold: true)
+    else:
+      rW = compWireResistance(c)
+      showWireTag = c.caption.isNotEmpty or rW >= 0.05 or c.id == selectedId
+      if showWireTag:
+        tag = if c.caption.isNotEmpty: "{c.caption} ({fmtOhmsAdaptive(rW)})" else: fmtOhmsAdaptive(rW)
+        valPos = Offset(mid.dx - nx * 18.0, mid.dy - ny * 18.0)
+        _paintCenteredText(canvas, tag, valPos, color: baseColor, size: 10.2, bold: true)
 
     if showCurrents and convCurrent.abs() > 1e-3:
       showOnWire = c.kind == CircuitComponentType.wire and len >= 90.0

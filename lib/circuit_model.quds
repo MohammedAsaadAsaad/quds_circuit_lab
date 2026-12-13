@@ -195,6 +195,133 @@ _fmtDisplayNum(v: double) -> String:
     return v.toStringAsFixed(2).replaceFirst(RegExp(r"\.?0+$"), "")
   return v.toStringAsFixed(3).replaceFirst(RegExp(r"\.?0+$"), "")
 
+wireDefaultMetersPerGrid() -> double = 0.01
+wireDefaultAreaMm2() -> double = 2.5
+wireDefaultTempC() -> double = 20.0
+wireDefaultMaterial() -> String = "copper"
+wireDefaultResistivity() -> double = 1.68e-8
+wireDefaultTempCoeff() -> double = 0.00393
+
+/// مواصفات مادة السلك الفيزيائية عند 20°C (المقاومة النوعية ρ ومعامل الحرارة α).
+class WireMaterialSpec:
+  id: String required
+  titleAr: String required
+  titleEn: String required
+  resistivity: double required
+  tempCoeff: double required
+  colorHex: String required
+
+wireMaterialCatalog() -> List<WireMaterialSpec>:
+  return [
+    WireMaterialSpec(id: "copper", titleAr: "نحاس", titleEn: "Copper", resistivity: 1.68e-8, tempCoeff: 0.00393, colorHex: "#CBD5E1"),
+    WireMaterialSpec(id: "silver", titleAr: "فضة", titleEn: "Silver", resistivity: 1.59e-8, tempCoeff: 0.00380, colorHex: "#E2E8F0"),
+    WireMaterialSpec(id: "gold", titleAr: "ذهب", titleEn: "Gold", resistivity: 2.44e-8, tempCoeff: 0.00340, colorHex: "#FACC15"),
+    WireMaterialSpec(id: "aluminum", titleAr: "ألمنيوم", titleEn: "Aluminum", resistivity: 2.65e-8, tempCoeff: 0.00429, colorHex: "#94A3B8"),
+    WireMaterialSpec(id: "tungsten", titleAr: "تنغستن", titleEn: "Tungsten", resistivity: 5.60e-8, tempCoeff: 0.00450, colorHex: "#A8A29E"),
+    WireMaterialSpec(id: "iron", titleAr: "حديد", titleEn: "Iron", resistivity: 9.71e-8, tempCoeff: 0.00651, colorHex: "#78716C"),
+    WireMaterialSpec(id: "nichrome", titleAr: "نيكروم", titleEn: "Nichrome", resistivity: 1.10e-6, tempCoeff: 0.00040, colorHex: "#FB923C"),
+    WireMaterialSpec(id: "ideal", titleAr: "مثالي (0Ω*)", titleEn: "Ideal (0Ω*)", resistivity: 2.50e-10, tempCoeff: 0.0, colorHex: "#38BDF8"),
+    WireMaterialSpec(id: "custom", titleAr: "مخصص", titleEn: "Custom", resistivity: 1.68e-8, tempCoeff: 0.00393, colorHex: "#CBD5E1")
+  ]
+
+wireMaterialById(id: String) -> WireMaterialSpec:
+  clean = id.trim().toLowerCase()
+  for m in wireMaterialCatalog():
+    if m.id == clean:
+      return m
+  return wireMaterialCatalog().first
+
+wireMaterialTitle(id: String, isArabic: bool) -> String:
+  spec = wireMaterialById(id)
+  return (if isArabic: spec.titleAr else: spec.titleEn)
+
+compWireGridDistance(c: CircuitComponent) -> double:
+  d = c.p1.distanceTo(c.p2)
+  return math.max<double>(0.25, d)
+
+compWireEffectiveLengthM(c: CircuitComponent) -> double:
+  if c.wireAutoLength:
+    return compWireGridDistance(c) * wireDefaultMetersPerGrid()
+  return math.max<double>(1e-4, c.wireLengthM)
+
+compWireDiameterMm(areaMm2: double) -> double:
+  a = math.max<double>(1e-6, areaMm2)
+  return 2.0 * math.sqrt(a / math.pi)
+
+compWireApproxAwg(areaMm2: double) -> int:
+  d = compWireDiameterMm(areaMm2)
+  raw = 36.0 - 39.0 * (math.log(d / 0.127) / math.log(92.0))
+  return raw.round().clamp(0, 40).toInt()
+
+compWireEffectiveResistivity(c: CircuitComponent) -> double:
+  rho20 = math.max<double>(1e-12, c.wireResistivity)
+  tempFactor = math.max<double>(0.05, 1.0 + c.wireTempCoeff * (c.wireTempC - 20.0))
+  return rho20 * tempFactor
+
+/// قانون بوييه الفيزيائي للسلك: R(T) = ρ₂₀ · [1 + α(T - 20°C)] · (L / A)
+compWireResistance(c: CircuitComponent) -> double:
+  lenM = compWireEffectiveLengthM(c)
+  areaM2 = math.max<double>(1e-10, c.wireAreaMm2 * 1e-6)
+  rhoT = compWireEffectiveResistivity(c)
+  rawR = rhoT * lenM / areaM2
+  return math.max<double>(1e-6, rawR)
+
+compWireHasCustomPhysics(c: CircuitComponent) -> bool:
+  if c.wireMaterial != wireDefaultMaterial():
+    return true
+  if (c.wireAreaMm2 - wireDefaultAreaMm2()).abs() > 1e-6:
+    return true
+  if not c.wireAutoLength:
+    return true
+  if (c.wireTempC - wireDefaultTempC()).abs() > 1e-4:
+    return true
+  if (c.wireResistivity - wireDefaultResistivity()).abs() > 1e-12:
+    return true
+  if (c.wireTempCoeff - wireDefaultTempCoeff()).abs() > 1e-6:
+    return true
+  return false
+
+fmtOhmsAdaptive(r: double) -> String:
+  a = r.abs()
+  if a < 1e-3:
+    return "{(a * 1e6).toStringAsFixed(0)}µΩ"
+  if a < 1.0:
+    return "{_fmtDisplayNum(a * 1000.0)}mΩ"
+  if a < 1000.0:
+    return "{_fmtDisplayNum(a)}Ω"
+  return "{_fmtDisplayNum(a / 1000.0)}kΩ"
+
+fmtVoltsAdaptive(v: double) -> String:
+  a = v.abs()
+  sign = if v < -1e-9: "-" else: ""
+  if a < 1e-6:
+    return "0 V"
+  if a < 1e-3:
+    return "{sign}{(a * 1e6).toStringAsFixed(0)} µV"
+  if a < 0.1:
+    return "{sign}{_fmtDisplayNum(a * 1000.0)} mV"
+  return "{sign}{a.toStringAsFixed(2)} V"
+
+fmtAmpsAdaptive(iVal: double) -> String:
+  a = iVal.abs()
+  if a < 1e-6:
+    return "0 A"
+  if a < 1e-3:
+    return "{(a * 1e6).toStringAsFixed(0)} µA"
+  if a < 1.0:
+    return "{_fmtDisplayNum(a * 1000.0)} mA"
+  return "{a.toStringAsFixed(3)} A"
+
+fmtPowerAdaptive(p: double) -> String:
+  a = p.abs()
+  if a < 1e-6:
+    return "0 W"
+  if a < 1e-3:
+    return "{(a * 1e6).toStringAsFixed(0)} µW"
+  if a < 0.1:
+    return "{_fmtDisplayNum(a * 1000.0)} mW"
+  return "{a.toStringAsFixed(2)} W"
+
 /// عنصر كهربائي غير قابل للتعديل موضوع على الشبكة البيانية.
 class CircuitComponent:
   id: String required
@@ -208,6 +335,13 @@ class CircuitComponent:
   caption: String = ""
   colorHex: String = "#34D399"
   probed: bool = false
+  wireMaterial: String = "copper"
+  wireResistivity: double = 1.68e-8
+  wireTempCoeff: double = 0.00393
+  wireAreaMm2: double = 2.5
+  wireLengthM: double = 0.1
+  wireAutoLength: bool = true
+  wireTempC: double = 20.0
 
   property displayName: String:
     get = if caption.trim().isNotEmpty: caption.trim() else: id
@@ -234,6 +368,8 @@ class CircuitComponent:
         return (if closed: "ON" else: "OFF")
       if kind == CircuitComponentType.ground:
         return "GND"
+      if kind == CircuitComponentType.wire:
+        return fmtOhmsAdaptive(compWireResistance(this))
       return ""
 
   toJson() -> Map<String, Object?>:
@@ -251,6 +387,15 @@ class CircuitComponent:
         out["phaseDeg"] = phaseDeg
     if kind == CircuitComponentType.switchComp:
       out["closed"] = closed
+    if kind == CircuitComponentType.wire:
+      out["wireMaterial"] = wireMaterial
+      out["wireResistivity"] = wireResistivity
+      out["wireTempCoeff"] = wireTempCoeff
+      out["wireAreaMm2"] = wireAreaMm2
+      out["wireLengthM"] = compWireEffectiveLengthM(this)
+      out["wireAutoLength"] = wireAutoLength
+      out["wireTempC"] = wireTempC
+      out["wireResistance"] = compWireResistance(this)
     if caption.isNotEmpty:
       out["label"] = caption
     out["color"] = colorHex
@@ -270,7 +415,14 @@ copyComp(
   closed: bool? = null,
   caption: String? = null,
   colorHex: String? = null,
-  probed: bool? = null
+  probed: bool? = null,
+  wireMaterial: String? = null,
+  wireResistivity: double? = null,
+  wireTempCoeff: double? = null,
+  wireAreaMm2: double? = null,
+  wireLengthM: double? = null,
+  wireAutoLength: bool? = null,
+  wireTempC: double? = null
 ) -> CircuitComponent:
   return CircuitComponent(
     id: id ?? base.id,
@@ -283,7 +435,14 @@ copyComp(
     closed: closed ?? base.closed,
     caption: caption ?? base.caption,
     colorHex: colorHex ?? base.colorHex,
-    probed: probed ?? base.probed
+    probed: probed ?? base.probed,
+    wireMaterial: wireMaterial ?? base.wireMaterial,
+    wireResistivity: wireResistivity ?? base.wireResistivity,
+    wireTempCoeff: wireTempCoeff ?? base.wireTempCoeff,
+    wireAreaMm2: wireAreaMm2 ?? base.wireAreaMm2,
+    wireLengthM: wireLengthM ?? base.wireLengthM,
+    wireAutoLength: wireAutoLength ?? base.wireAutoLength,
+    wireTempC: wireTempC ?? base.wireTempC
   )
 
 _qudsStr(raw: String) -> String:
@@ -293,6 +452,8 @@ _qudsStr(raw: String) -> String:
 _fmtQudsNum(v: double) -> String:
   if (v - v.roundToDouble()).abs() < 1e-6:
     return "{v.round()}.0"
+  if v.abs() > 0.0 and v.abs() < 1e-4:
+    return v.toStringAsExponential(3)
   return v.toStringAsFixed(4).replaceFirst(RegExp(r"0+$"), "").replaceFirst(RegExp(r"\.$"), ".0")
 
 /// مستند الدارة الكامل: يدعم التراجع والإعادة وتوليد كود قدس 1.2 ثنائي الاتجاه.
@@ -493,7 +654,24 @@ class CircuitDocument:
         else if comp.kind == CircuitComponentType.ground:
           buf.writeln("c.ground({p1Str}, id: {idQ})")
         else:
-          buf.writeln("c.wire({p1Str}, {p2Str}, id: {idQ})")
+          var wExtras: List<String> = []
+          if comp.wireMaterial != wireDefaultMaterial():
+            wExtras.add("material: {_qudsStr(comp.wireMaterial)}")
+          if (comp.wireAreaMm2 - wireDefaultAreaMm2()).abs() > 1e-6:
+            wExtras.add("areaMm2: {_fmtQudsNum(comp.wireAreaMm2)}")
+          if not comp.wireAutoLength:
+            wExtras.add("lengthM: {_fmtQudsNum(comp.wireLengthM)}")
+          matSpec = wireMaterialById(comp.wireMaterial)
+          if comp.wireMaterial == "custom" or (comp.wireResistivity - matSpec.resistivity).abs() > 1e-12:
+            wExtras.add("resistivity: {_fmtQudsNum(comp.wireResistivity)}")
+          if (comp.wireTempC - wireDefaultTempC()).abs() > 1e-4:
+            wExtras.add("tempC: {_fmtQudsNum(comp.wireTempC)}")
+          if (comp.wireTempCoeff - matSpec.tempCoeff).abs() > 1e-6:
+            wExtras.add("alpha: {_fmtQudsNum(comp.wireTempCoeff)}")
+          for ex in extras:
+            wExtras.add(ex)
+          wTail = if wExtras.isEmpty: "" else: ", {wExtras.join(', ')}"
+          buf.writeln("c.wire({p1Str}, {p2Str}, id: {idQ}{wTail})")
 
     buf.writeln()
     buf.writeln("# Run DC operating-point analysis & print summary")

@@ -10,6 +10,7 @@ import '../.dart_tool/quds/out/lib/circuit_board_widget.dart';
 import '../.dart_tool/quds/out/lib/circuit_kernel.dart';
 import '../.dart_tool/quds/out/lib/circuit_model.dart';
 import '../.dart_tool/quds/out/lib/circuit_presets.dart';
+import '../.dart_tool/quds/out/lib/component_inspector_widget.dart';
 import '../.dart_tool/quds/out/lib/main.dart';
 import '../.dart_tool/quds/out/lib/quds_circuit_workbench.dart';
 
@@ -548,6 +549,218 @@ void main() {
       host.commitDeferredEdit();
       expect(fullNotifies, equals(1));
       expect(host.qudsSource, contains('c.resistor("R1"'));
+    });
+
+    test(
+        'Physical wire Pouillet Law R(T)=rho*(1+alpha*(T-20))*L/A: geometric length current divider, segment-split invariance, material/area/temp & Quds sync',
+        () async {
+      final host = QudsCircuitKernelHost();
+      addTearDown(host.dispose);
+
+      // 1. User's exact triangle circuit: 10V, 5Ω, parallel diagonal G-C (len=sqrt(10^2+5^2)=11.18)
+      //    vs two-segment path G-D-C (len=10+5=15.0). Current MUST divide strictly by
+      //    real physical length (15 / 26.18 vs 11.18 / 26.18), NOT segment count (2:1)!
+      const triangleQuds = '''
+use host:circuit as c
+c.clear()
+c.node("A", 3, 2)
+c.node("B", 8, 2)
+c.node("C", 13, 2)
+c.node("D", 13, 7)
+c.node("G", 3, 7)
+c.battery("V1", "A", "G", voltage: 10.0)
+c.resistor("R1", "A", "B", ohms: 5.0)
+c.wire("B", "C", id: "W_top")
+c.wire("G", "C", id: "W_diag")
+c.wire("G", "D", id: "W_bot")
+c.wire("D", "C", id: "W_right")
+c.ground("G", id: "GND1")
+c.solve()
+''';
+      final rep = await host.runQudsCode(triangleQuds, false);
+      expect(rep.succeeded, isTrue, reason: '${rep.error}');
+      final iDiag = host.dcResult.branch('W_diag')!.current.abs();
+      final iBot = host.dcResult.branch('W_bot')!.current.abs();
+      final iRight = host.dcResult.branch('W_right')!.current.abs();
+      final iTop = host.dcResult.branch('W_top')!.current.abs();
+
+      // KCL at node C: iDiag + iRight == iTop == ~2.0A
+      expect(iTop, closeTo(2.0, 1e-2));
+      expect(iBot, closeTo(iRight, 1e-4));
+      expect(iDiag + iRight, closeTo(iTop, 1e-3));
+
+      // Ratio iDiag / iBot MUST match L_GDC / L_GC = 15 / sqrt(125) ≈ 1.3416 (NOT 2.0!)
+      final expectedRatio = 15.0 / math.sqrt(125.0);
+      expect(iDiag / iBot, closeTo(expectedRatio, 1e-2));
+
+      // 2. Splitting one straight wire of length 10 into 2 segments (4 + 6) MUST produce
+      //    identical total resistance and 50/50 split against a parallel 1-segment length-10 wire!
+      const splitQuds = '''
+use host:circuit as c
+c.clear()
+c.battery("V1", [0, 0], [0, 4], voltage: 10.0)
+c.resistor("R1", [0, 0], [2, 0], ohms: 5.0)
+c.wire([2, 0], [12, 0], id: "W_single")
+c.wire([12, 0], [12, 4], id: "W_ret_r")
+c.wire([12, 4], [0, 4], id: "W_ret_b")
+c.wire([2, 0], [6, 0], id: "W_half1")
+c.wire([6, 0], [12, 0], id: "W_half2")
+c.ground([0, 4], id: "GND1")
+c.solve()
+''';
+      final repSplit = await host.runQudsCode(splitQuds, false);
+      expect(repSplit.succeeded, isTrue, reason: '${repSplit.error}');
+      final iSingle = host.dcResult.branch('W_single')!.current.abs();
+      final iHalf1 = host.dcResult.branch('W_half1')!.current.abs();
+      final iHalf2 = host.dcResult.branch('W_half2')!.current.abs();
+      expect(iHalf1, closeTo(iHalf2, 1e-4));
+      expect(iSingle, closeTo(iHalf1, 1e-3)); // Exact 50/50!
+
+      // 3. Exact Pouillet's Law verification: Material (Copper vs Nichrome), Area, Length, Temp
+      final cuWire = CircuitComponent(
+        id: 'W_cu',
+        kind: CircuitComponentType.wire,
+        p1: GridPoint(0, 0),
+        p2: GridPoint(4, 0),
+        wireMaterial: 'copper',
+        wireResistivity: 1.68e-8,
+        wireTempCoeff: 0.00393,
+        wireAreaMm2: 1.5,
+        wireLengthM: 10.0,
+        wireAutoLength: false,
+        wireTempC: 20.0,
+      );
+      // R = 1.68e-8 * 10 / 1.5e-6 = 0.112 Ω
+      expect(compWireResistance(cuWire), closeTo(0.112, 1e-6));
+
+      // Double area -> half resistance
+      final cuThick = CircuitComponent(
+        id: cuWire.id,
+        kind: cuWire.kind,
+        p1: cuWire.p1,
+        p2: cuWire.p2,
+        wireMaterial: cuWire.wireMaterial,
+        wireResistivity: cuWire.wireResistivity,
+        wireTempCoeff: cuWire.wireTempCoeff,
+        wireAreaMm2: 3.0,
+        wireLengthM: cuWire.wireLengthM,
+        wireAutoLength: cuWire.wireAutoLength,
+        wireTempC: cuWire.wireTempC,
+      );
+      expect(compWireResistance(cuThick), closeTo(0.056, 1e-6));
+
+      // Heat to 120°C (ΔT = +100°C): R(120) = 0.112 * (1 + 0.00393 * 100) = 0.156016 Ω
+      final cuHot = CircuitComponent(
+        id: cuWire.id,
+        kind: cuWire.kind,
+        p1: cuWire.p1,
+        p2: cuWire.p2,
+        wireMaterial: cuWire.wireMaterial,
+        wireResistivity: cuWire.wireResistivity,
+        wireTempCoeff: cuWire.wireTempCoeff,
+        wireAreaMm2: cuWire.wireAreaMm2,
+        wireLengthM: cuWire.wireLengthM,
+        wireAutoLength: cuWire.wireAutoLength,
+        wireTempC: 120.0,
+      );
+      expect(compWireResistance(cuHot), closeTo(0.112 * 1.393, 1e-5));
+
+      // Nichrome 10m, 1.5mm² at 20°C: R = 1.10e-6 * 10 / 1.5e-6 = 7.3333 Ω
+      final nichromePreset =
+          circuitPresets().firstWhere((p) => p.id == 'wire_physics_lab');
+      final repLab = await host.loadPreset(nichromePreset);
+      expect(repLab.succeeded, isTrue, reason: '${repLab.error}');
+      final rCu = compWireResistance(host.document.byId('W_Cu')!);
+      final rAl = compWireResistance(host.document.byId('W_Al')!);
+      final rNi = compWireResistance(host.document.byId('W_NiCr')!);
+      expect(rCu, closeTo(0.112, 1e-4));
+      expect(rAl, closeTo(2.65e-8 * 10.0 / 1.5e-6, 1e-4));
+      expect(rNi, closeTo(1.10e-6 * 10.0 / 1.5e-6, 1e-3));
+      // Copper carries more current than Aluminum, which carries far more than Nichrome
+      final iCu = host.dcResult.branch('W_Cu')!.current.abs();
+      final iAl = host.dcResult.branch('W_Al')!.current.abs();
+      final iNi = host.dcResult.branch('W_NiCr')!.current.abs();
+      expect(iCu, greaterThan(iAl));
+      expect(iAl, greaterThan(iNi * 10.0));
+
+      // Bidirectional Quds code round-trip preserves physical wire properties
+      final baseCu = host.document.byId('W_Cu')!;
+      host.updateComponentVisual(
+        CircuitComponent(
+          id: baseCu.id,
+          kind: baseCu.kind,
+          p1: baseCu.p1,
+          p2: baseCu.p2,
+          value: baseCu.value,
+          caption: baseCu.caption,
+          colorHex: baseCu.colorHex,
+          probed: baseCu.probed,
+          wireMaterial: baseCu.wireMaterial,
+          wireResistivity: baseCu.wireResistivity,
+          wireTempCoeff: baseCu.wireTempCoeff,
+          wireAreaMm2: 4.0,
+          wireLengthM: baseCu.wireLengthM,
+          wireAutoLength: baseCu.wireAutoLength,
+          wireTempC: 80.0,
+        ),
+        true,
+        false,
+      );
+      expect(host.qudsSource, contains('areaMm2: 4.0'));
+      expect(host.qudsSource, contains('tempC: 80.0'));
+      expect(host.qudsSource, contains('material: "nichrome"'));
+    });
+
+    testWidgets(
+        'Selecting a wire opens Physical Wire Inspector (Material, Resistivity, Area, Length, Temp) and updates simulation live',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final host = QudsCircuitKernelHost();
+      addTearDown(host.dispose);
+      final wirePreset =
+          circuitPresets().firstWhere((p) => p.id == 'wire_physics_lab');
+      await host.loadPreset(wirePreset);
+      host.selectComponent('W_Cu', false);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ListenableBuilder(
+                listenable: host,
+                builder: (_, __) => ComponentInspectorWidget(
+                  host: host,
+                  isArabic: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('wire_mat_copper')), findsOneWidget);
+      expect(find.byKey(const Key('wire_mat_nichrome')), findsOneWidget);
+      expect(find.byKey(const Key('wire_rho_input')), findsOneWidget);
+      expect(find.byKey(const Key('wire_area_input')), findsOneWidget);
+      expect(find.byKey(const Key('wire_auto_length_switch')), findsOneWidget);
+      expect(find.byKey(const Key('wire_temp_slider')), findsOneWidget);
+
+      final iBefore = host.dcResult.branch('W_Cu')!.current.abs();
+      // Tap Nichrome material chip -> resistance jumps 65x -> current drops sharply!
+      await tester.tap(find.byKey(const Key('wire_mat_nichrome')));
+      await tester.pumpAndSettle();
+      final iAfter = host.dcResult.branch('W_Cu')!.current.abs();
+      expect(host.document.byId('W_Cu')!.wireMaterial, equals('nichrome'));
+      expect(iAfter, lessThan(iBefore * 0.2));
+      expect(tester.takeException(), isNull);
     });
   });
 }
