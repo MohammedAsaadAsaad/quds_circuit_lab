@@ -1,0 +1,409 @@
+# محرر كود قدس 1.2 الحي المرتبط بنواة الدارات (تلوين فوري + إكمال تلقائي لـ host:circuit + تشغيل حي) — 100% قدس
+use package:flutter/material.dart
+use package:flutter/services.dart
+use package:quds/editor_engine.dart
+use circuit_kernel
+
+class _QudsHighlightController extends TextEditingController:
+  init(initialText: String? = null) super(text: initialText)
+
+  @override
+  buildTextSpan(
+    context: BuildContext required,
+    style: TextStyle? = null,
+    withComposing: bool required
+  ) -> TextSpan:
+    source = text
+    baseStyle = style ?? TextStyle(
+      fontFamily: "JetBrainsMono",
+      fontSize: 12.5,
+      height: 1.48,
+      color: Color(0xFFE2E8F0)
+    )
+    if source.isEmpty:
+      return TextSpan(style: baseStyle, text: "")
+
+    spans = highlightQudsSource(source)
+    palette = QudsEditorThemePalette.dark()
+    var children: List<InlineSpan> = []
+    var cursor: int = 0
+
+    for s in spans:
+      if s.startOffset > cursor and s.startOffset <= source.length:
+        children.add(TextSpan(
+          text: source.substring(cursor, s.startOffset),
+          style: baseStyle
+        ))
+      if s.endOffset > s.startOffset and s.endOffset <= source.length:
+        argb = palette.colors[s.category]
+        children.add(TextSpan(
+          text: source.substring(s.startOffset, s.endOffset),
+          style: if argb != null: baseStyle.copyWith(color: Color(argb)) else: baseStyle
+        ))
+        cursor = s.endOffset
+
+    if cursor < source.length:
+      children.add(TextSpan(text: source.substring(cursor), style: baseStyle))
+    return TextSpan(style: baseStyle, children: children)
+
+class CircuitCodeEditorPane extends StatefulWidget:
+  host: QudsCircuitKernelHost required
+  isArabic: bool required
+  onRunCompleted: VoidCallback? = null
+
+  @override
+  createState() -> State<CircuitCodeEditorPane> = _CircuitCodeEditorPaneState()
+
+class _CircuitCodeEditorPaneState extends State<CircuitCodeEditorPane>:
+  var _ctrl: _QudsHighlightController? = null
+  var _engine: QudsEditorEngine? = null
+
+  var _analysis: QudsEditorAnalysis? = null
+  var _completions: List<QudsCompletionItem> = []
+  var _running: bool = false
+  var _dirty: bool = false
+  var _lastHostSource: String = ""
+  var _lastAnalyzedText: String = ""
+
+  @override
+  initState() -> void:
+    super.initState()
+    _engine = widget.host.createEditorEngine()
+    _lastHostSource = widget.host.qudsSource
+    ctrl = _QudsHighlightController(initialText: _lastHostSource)
+    _ctrl = ctrl
+    ctrl.addListener(_onTextOrCursorChanged)
+    widget.host.addListener(_onHostChanged)
+    _reanalyze()
+
+  @override
+  dispose() -> void:
+    widget.host.removeListener(_onHostChanged)
+    ctrl = _ctrl
+    if ctrl != null:
+      ctrl.removeListener(_onTextOrCursorChanged)
+      ctrl.dispose()
+    super.dispose()
+
+  _onHostChanged() -> void:
+    ctrl = _ctrl
+    if ctrl == null:
+      return
+    if widget.host.qudsSource != _lastHostSource:
+      _lastHostSource = widget.host.qudsSource
+      if not _dirty or ctrl.text != _lastHostSource:
+        ctrl.value = TextEditingValue(
+          text: _lastHostSource,
+          selection: TextSelection.collapsed(offset: _lastHostSource.length)
+        )
+        _dirty = false
+        _reanalyze()
+    if mounted:
+      setState(() -> null)
+
+  _onTextOrCursorChanged() -> void:
+    ctrl = _ctrl
+    eng = _engine
+    if ctrl == null or eng == null:
+      return
+    txt = ctrl.text
+    if txt != _lastHostSource:
+      _dirty = true
+    if txt != _lastAnalyzedText:
+      _reanalyze()
+    offset = ctrl.selection.baseOffset
+    if offset >= 0 and offset <= txt.length:
+      before = txt.substring(0, offset)
+      shouldSuggest = RegExp(r'(?:use\s+host:|[\w]+\.[A-Za-z0-9_]*|"(?:circuit:)?)$').hasMatch(before)
+      _completions = if shouldSuggest: eng.completeAt(txt, offset).take(8).toList() else: []
+    else:
+      _completions = []
+    if mounted:
+      setState(() -> null)
+
+  _reanalyze() -> void:
+    ctrl = _ctrl
+    eng = _engine
+    if ctrl == null or eng == null:
+      return
+    _lastAnalyzedText = ctrl.text
+    _analysis = eng.analyze(ctrl.text, file: "circuit.quds")
+
+  _applyCompletion(item: QudsCompletionItem) -> void:
+    ctrl = _ctrl
+    if ctrl == null:
+      return
+    txt = ctrl.text
+    offset = ctrl.selection.baseOffset.clamp(0, txt.length).toInt()
+    replaceLen = (item.replaceLength ?? 0).clamp(0, offset).toInt()
+    start = offset - replaceLen
+    nextText = txt.substring(0, start) + item.insertText + txt.substring(offset)
+    ctrl.value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(offset: start + item.insertText.length)
+    )
+
+  _runScript() async -> Future<void>:
+    ctrl = _ctrl
+    if _running or ctrl == null:
+      return
+    setState(() -> :
+      _running = true
+    )
+    report = await widget.host.runQudsCode(ctrl.text)
+    _lastHostSource = widget.host.qudsSource
+    _dirty = false
+    if mounted:
+      setState(() -> :
+        _running = false
+      )
+      if report.succeeded:
+        cb = widget.onRunCompleted
+        if cb != null:
+          cb()
+
+  _showSchemaDialog() -> void:
+    jsonText = widget.host.exportSchemaJson()
+    showDialog<void>(
+      context: context,
+      builder: (ctx: BuildContext) -> AlertDialog(
+        backgroundColor: Color(0xFF141E28),
+        title: Text(
+          if widget.isArabic: "مخطط النواة (quds_kernel.json)" else: "Kernel Schema (quds_kernel.json)",
+          style: TextStyle(color: Colors.white, fontSize: 15.0)
+        ),
+        content: SizedBox(
+          width: 520.0,
+          height: 380.0,
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: SingleChildScrollView(
+              child: SelectableText(
+                jsonText,
+                style: TextStyle(
+                  color: Color(0xFF93C5FD),
+                  fontFamily: "JetBrainsMono",
+                  fontSize: 11.5
+                )
+              )
+            )
+          )
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () -> :
+              Clipboard.setData(ClipboardData(text: jsonText))
+              Navigator.of(ctx).pop()
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text(if widget.isArabic: "تم نسخ quds_kernel.json للحافظة" else: "Copied quds_kernel.json to clipboard")
+              ))
+            ,
+            icon: Icon(Icons.copy, size: 16.0),
+            label: Text(if widget.isArabic: "نسخ" else: "Copy")
+          ),
+          TextButton(
+            onPressed: () -> Navigator.of(ctx).pop(),
+            child: Text(if widget.isArabic: "إغلاق" else: "Close")
+          )
+        ]
+      )
+    )
+
+  @override
+  build(context: BuildContext) -> Widget:
+    ar = widget.isArabic
+    var errors: List<QudsEditorDiagnostic> = []
+    an = _analysis
+    if an != null:
+      for d in an.diagnostics:
+        if d.severity == QudsDiagnosticSeverity.error:
+          errors.add(d)
+    report = widget.host.lastReport
+
+    var consoleLines: List<Widget> = []
+    if errors.isNotEmpty:
+      for e in errors.take(2):
+        consoleLines.add(Text(
+          "⚠ L{e.line}: {e.code} {e.message}",
+          style: TextStyle(
+            color: Color(0xFFFB7185),
+            fontSize: 11.0,
+            fontFamily: "JetBrainsMono"
+          )
+        ))
+    else if not report.succeeded and report.error != null:
+      consoleLines.add(Text(
+        "✖ {report.error}",
+        style: TextStyle(
+          color: Color(0xFFFB7185),
+          fontSize: 11.0,
+          fontFamily: "JetBrainsMono"
+        )
+      ))
+    else:
+      consoleLines.add(Text(
+        "✓ Quds Circuit Kernel ({report.elapsedMs}ms) — 0 errors",
+        style: TextStyle(
+          color: Color(0xFF34D399),
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          fontFamily: "JetBrainsMono"
+        )
+      ))
+      for line in report.printedLines:
+        consoleLines.add(Text(
+          "› {line}",
+          style: TextStyle(
+            color: Color(0xFFCBD5E1),
+            fontSize: 11.0,
+            fontFamily: "JetBrainsMono"
+          )
+        ))
+
+    var paneChildren: List<Widget> = [
+      Container(
+        padding: EdgeInsets.symmetric(horizontal: 10.0, vertical: 7.0),
+        decoration: BoxDecoration(
+          color: Color(0xFF141E28),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(13.0)),
+          border: Border(bottom: BorderSide(color: Color(0xFF22303E)))
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.code, size: 16.0, color: Color(0xFF38BDF8)),
+            SizedBox(width: 6.0),
+            Expanded(
+              child: Text(
+                if ar: "كود الدارة (قدس 1.2)" else: "Quds 1.2 Circuit Code",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700
+                )
+              )
+            ),
+            Tooltip(
+              message: if ar: "تصدير مخطط النواة quds_kernel.json" else: "View quds_kernel.json",
+              child: IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.schema_outlined, size: 17.0, color: Color(0xFF94A3B8)),
+                onPressed: _showSchemaDialog
+              )
+            ),
+            Tooltip(
+              message: if ar: "مزامنة الكود من الرسم" else: "Regenerate code from board",
+              child: IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.sync, size: 17.0, color: Color(0xFF94A3B8)),
+                onPressed: () -> :
+                  _dirty = false
+                  widget.host.syncCodeFromBoard()
+              )
+            ),
+            SizedBox(width: 4.0),
+            FilledButton.icon(
+              onPressed: if _running: null else: _runScript,
+              style: FilledButton.styleFrom(
+                backgroundColor: Color(0xFF10B981),
+                foregroundColor: Colors.white,
+                padding: EdgeInsets.symmetric(horizontal: 12.0, vertical: 6.0),
+                minimumSize: Size(0.0, 32.0)
+              ),
+              icon: if _running: SizedBox(width: 13.0, height: 13.0, child: CircularProgressIndicator(strokeWidth: 2.0, color: Colors.white)) else: Icon(Icons.play_arrow, size: 16.0),
+              label: Text(
+                if ar: "تشغيل" else: "Run",
+                style: TextStyle(fontSize: 12.0, fontWeight: FontWeight.w700)
+              )
+            )
+          ]
+        )
+      )
+    ]
+
+    if _completions.isNotEmpty:
+      paneChildren.add(Container(
+        height: 36.0,
+        color: Color(0xFF111B26),
+        padding: EdgeInsets.symmetric(horizontal: 8.0),
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: _completions.length,
+          separatorBuilder: (c: BuildContext, i: int) -> SizedBox(width: 6.0),
+          itemBuilder: (c: BuildContext, idx: int) -> :
+            item = _completions[idx]
+            return Center(
+              child: ActionChip(
+                visualDensity: VisualDensity.compact,
+                backgroundColor: Color(0xFF1E293B),
+                side: BorderSide(color: Color(0xFF38BDF8)),
+                label: Text(
+                  item.label,
+                  style: TextStyle(
+                    color: Color(0xFF7DD3FC),
+                    fontSize: 11.0,
+                    fontFamily: "JetBrainsMono"
+                  )
+                ),
+                onPressed: () -> _applyCompletion(item)
+              )
+            )
+        )
+      ))
+
+    paneChildren.add(Expanded(
+      child: Directionality(
+        textDirection: TextDirection.ltr,
+        child: TextField(
+          controller: _ctrl,
+          maxLines: null,
+          expands: true,
+          textAlignVertical: TextAlignVertical.top,
+          keyboardType: TextInputType.multiline,
+          autocorrect: false,
+          enableSuggestions: false,
+          style: TextStyle(
+            fontFamily: "JetBrainsMono",
+            fontSize: 12.5,
+            height: 1.48,
+            color: Color(0xFFE2E8F0)
+          ),
+          decoration: InputDecoration(
+            contentPadding: EdgeInsets.all(12.0),
+            border: InputBorder.none
+          )
+        )
+      )
+    ))
+
+    paneChildren.add(Container(
+      constraints: BoxConstraints(maxHeight: 108.0),
+      padding: EdgeInsets.symmetric(horizontal: 10.0, vertical: 7.0),
+      decoration: BoxDecoration(
+        color: Color(0xFF0A1017),
+        borderRadius: BorderRadius.vertical(bottom: Radius.circular(13.0)),
+        border: Border(top: BorderSide(color: Color(0xFF1E293B)))
+      ),
+      child: SingleChildScrollView(
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: consoleLines
+          )
+        )
+      )
+    ))
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Color(0xFF0E1620),
+        borderRadius: BorderRadius.circular(14.0),
+        border: Border.all(color: Color(0xFF22303E))
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: paneChildren
+      )
+    )

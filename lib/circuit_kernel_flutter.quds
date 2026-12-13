@@ -1,0 +1,74 @@
+# ربط نواة الدارات مع QudsFlutterKernel وتسجيل عناصر العرض الأصلية (circuit:board, circuit:scope, circuit:equations) — 100% قدس
+use package:flutter/material.dart
+use package:quds_codepush_flutter/quds_codepush_flutter.dart
+use calculation_steps_widget
+use circuit_board_widget
+use circuit_kernel
+use circuit_scope_widget
+use circuit_solver
+
+createCircuitFlutterKernel(
+  host: QudsCircuitKernelHost,
+  isArabicGetter: ValueGetter<bool>? = null
+) -> QudsFlutterKernel:
+  fk = QudsFlutterKernel(host.kernel)
+
+  fk.registerWidget(
+    "circuit:board",
+    (ctx: QudsWidgetContext) -> :
+      height = (ctx.numProp("height") ?? 320.0).clamp(160.0, 900.0).toDouble()
+      interactive = ctx.boolProp("interactive", fallback: true)
+      ar = if isArabicGetter != null: isArabicGetter() else: true
+      return InteractiveCircuitBoard(
+        host: host,
+        isArabic: ar,
+        interactive: interactive,
+        height: height
+      )
+    ,
+    descriptor: host.kernel.widgets.firstWhere((w: QudsWidgetDescriptor) -> w.name == "circuit:board")
+  )
+
+  fk.registerWidget(
+    "circuit:scope",
+    (ctx: QudsWidgetContext) -> :
+      waveform = ctx.resolveHandle<CircuitTransientResult>("waveform") ?? host.transientResult
+      sweep = ctx.resolveHandle<CircuitSweepResult>("sweep") ?? host.sweepResult
+      height = (ctx.numProp("height") ?? 190.0).clamp(110.0, 500.0).toDouble()
+      title = ctx.strProp("title") ?? "Oscilloscope"
+      ar = if isArabicGetter != null: isArabicGetter() else: true
+      probed = Set<String>()
+      for c in host.document.components:
+        if c.probed:
+          probed.add(c.id)
+      return CircuitScopeWidget(
+        transient: waveform,
+        sweep: sweep,
+        title: title,
+        isArabic: ar,
+        height: height,
+        probedIds: probed,
+        onRunTransient: host.runTransientNow
+      )
+    ,
+    descriptor: host.kernel.widgets.firstWhere((w: QudsWidgetDescriptor) -> w.name == "circuit:scope")
+  )
+
+  fk.registerWidget(
+    "circuit:equations",
+    (ctx: QudsWidgetContext) -> :
+      ar = if isArabicGetter != null: isArabicGetter() else: true
+      t = ctx.strProp("title")
+      return ListenableBuilder(
+        listenable: host,
+        builder: (c: BuildContext, ch: Widget?) -> CalculationStepsWidget(
+          dcResult: host.dcResult,
+          isArabic: ar,
+          title: t
+        )
+      )
+    ,
+    descriptor: host.kernel.widgets.firstWhere((w: QudsWidgetDescriptor) -> w.name == "circuit:equations")
+  )
+
+  return fk

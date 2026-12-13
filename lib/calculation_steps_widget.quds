@@ -1,0 +1,139 @@
+# بطاقة عرض خطوات الحساب التلقائية (معادلات كيرشوف KCL وقانون أوم والمقاومة المكافئة) — 100% قدس
+use package:flutter/material.dart
+use circuit_solver
+
+_parseStepColorHex(raw: String) -> Color:
+  clean = raw.trim().replaceFirst("#", "")
+  if clean.length == 6:
+    v = int.tryParse("FF{clean}", radix: 16)
+    if v != null:
+      return Color(v)
+  return Color(0xFF38BDF8)
+
+class CalculationStepsWidget extends StatefulWidget:
+  dcResult: CircuitDcResult required
+  isArabic: bool = true
+  title: String? = null
+
+  @override
+  createState() -> State<CalculationStepsWidget> = _CalculationStepsWidgetState()
+
+class _CalculationStepsWidgetState extends State<CalculationStepsWidget>:
+  var _activeStep: int = 0
+
+  @override
+  build(context: BuildContext) -> Widget:
+    steps = widget.dcResult.steps
+    clamped = if steps.isEmpty: 0 else: _activeStep.clamp(0, steps.length - 1).toInt()
+    current = if steps.isEmpty: null else: steps[clamped]
+
+    var stepPills: List<Widget> = []
+    for i in 0..<steps.length:
+      idx = i
+      active = idx == clamped
+      stepPills.add(Padding(
+        padding: EdgeInsets.only(left: 4.0),
+        child: InkWell(
+          onTap: () -> setState(() -> :
+            _activeStep = idx
+          ),
+          borderRadius: BorderRadius.circular(6.0),
+          child: Container(
+            padding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 3.0),
+            decoration: BoxDecoration(
+              color: if active: Color(0xFF0EA5E9) else: Color(0xFF1E293B),
+              borderRadius: BorderRadius.circular(6.0)
+            ),
+            child: Text(
+              "{idx + 1}",
+              style: TextStyle(
+                color: if active: Colors.white else: Color(0xFF94A3B8),
+                fontSize: 11.0,
+                fontWeight: FontWeight.w700
+              )
+            )
+          )
+        )
+      ))
+
+    var bodyChildren: List<Widget> = []
+    var headerRow: List<Widget> = [
+      Icon(Icons.functions, size: 17.0, color: Color(0xFF38BDF8)),
+      SizedBox(width: 6.0),
+      Expanded(
+        child: Text(
+          widget.title ?? (if widget.isArabic: "خطوات الحساب التلقائية" else: "CALCULATION STEPS"),
+          style: TextStyle(
+            color: Color(0xFF38BDF8),
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.7
+          )
+        )
+      )
+    ]
+    if steps.length > 1:
+      headerRow.add(Row(mainAxisSize: MainAxisSize.min, children: stepPills))
+    bodyChildren.add(Row(children: headerRow))
+
+    if current == null:
+      bodyChildren.add(SizedBox(height: 10.0))
+      bodyChildren.add(Text(
+        if widget.isArabic: "أضف مصدراً ومقاومات لرؤية المعادلات الفورية." else: "Add a source and components to compute live equations.",
+        style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.0)
+      ))
+    else:
+      bodyChildren.add(SizedBox(height: 8.0))
+      bodyChildren.add(Text(
+        if widget.isArabic: current.titleAr else: current.titleEn,
+        style: TextStyle(
+          color: Color(0xFF94A3B8),
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600
+        )
+      ))
+      bodyChildren.add(SizedBox(height: 8.0))
+      var eqRows: List<Widget> = []
+      for eq in current.equations:
+        c = _parseStepColorHex(eq.colorHex)
+        eqRows.add(Padding(
+          padding: EdgeInsets.symmetric(vertical: 4.0),
+          child: Container(
+            padding: EdgeInsets.symmetric(horizontal: 10.0, vertical: 7.0),
+            decoration: BoxDecoration(
+              color: Color(0xFF0D141C),
+              borderRadius: BorderRadius.circular(8.0),
+              border: Border.all(color: c.withValues(alpha: 0.35))
+            ),
+            child: Text(
+              eq.expression,
+              style: TextStyle(
+                color: c,
+                fontSize: 12.5,
+                fontFamily: "JetBrainsMono",
+                fontWeight: FontWeight.w600
+              )
+            )
+          )
+        ))
+      bodyChildren.add(Directionality(
+        textDirection: TextDirection.ltr,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: eqRows
+        )
+      ))
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Color(0xFF141E28),
+        borderRadius: BorderRadius.circular(14.0),
+        border: Border.all(color: Color(0xFF233242))
+      ),
+      padding: EdgeInsets.all(14.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: bodyChildren
+      )
+    )

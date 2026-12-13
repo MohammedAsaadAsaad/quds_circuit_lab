@@ -1,0 +1,505 @@
+# النموذج البياني للدارة الكهربائية (GridPoint + CircuitComponent + CircuitDocument) — 100% بلغة قدس (Quds 1.2)
+use dart:math as math
+
+/// إحداثي شبكي صحيح على لوحة الدارة؛ كل طرفين بنفس الإحداثي متصلان كهربائياً.
+class GridPoint:
+  x: int required
+  y: int required
+
+  init(this.x, this.y)
+
+  operator +(other: GridPoint) -> GridPoint = GridPoint(x + other.x, y + other.y)
+  operator -(other: GridPoint) -> GridPoint = GridPoint(x - other.x, y - other.y)
+
+  distanceTo(other: GridPoint) -> double:
+    dx = (x - other.x).toDouble()
+    dy = (y - other.y).toDouble()
+    return math.sqrt(dx * dx + dy * dy)
+
+  @override
+  operator ==(other: Object) -> bool:
+    if identical(this, other):
+      return true
+    if other is GridPoint:
+      return other.x == x and other.y == y
+    return false
+
+  @override
+  property hashCode: int:
+    get = Object.hash(x, y)
+
+  @override
+  toString() -> String = "({x}, {y})"
+
+/// جميع أنواع العناصر الكهربائية المدعومة في نواة QudsCircuitKernel.
+enum CircuitComponentType:
+  dcSource
+  acSource
+  currentSource
+  resistor
+  capacitor
+  inductor
+  diode
+  led
+  switchComp
+  lamp
+  ground
+  wire
+
+compCodeName(k: CircuitComponentType) -> String:
+  if k == CircuitComponentType.dcSource:
+    return "battery"
+  if k == CircuitComponentType.acSource:
+    return "acSource"
+  if k == CircuitComponentType.currentSource:
+    return "currentSource"
+  if k == CircuitComponentType.resistor:
+    return "resistor"
+  if k == CircuitComponentType.capacitor:
+    return "capacitor"
+  if k == CircuitComponentType.inductor:
+    return "inductor"
+  if k == CircuitComponentType.diode:
+    return "diode"
+  if k == CircuitComponentType.led:
+    return "led"
+  if k == CircuitComponentType.switchComp:
+    return "switchComp"
+  if k == CircuitComponentType.lamp:
+    return "lamp"
+  if k == CircuitComponentType.ground:
+    return "ground"
+  return "wire"
+
+compIdPrefix(k: CircuitComponentType) -> String:
+  if k == CircuitComponentType.dcSource:
+    return "V"
+  if k == CircuitComponentType.acSource:
+    return "AC"
+  if k == CircuitComponentType.currentSource:
+    return "I"
+  if k == CircuitComponentType.resistor:
+    return "R"
+  if k == CircuitComponentType.capacitor:
+    return "C"
+  if k == CircuitComponentType.inductor:
+    return "L"
+  if k == CircuitComponentType.diode:
+    return "D"
+  if k == CircuitComponentType.led:
+    return "LED"
+  if k == CircuitComponentType.switchComp:
+    return "SW"
+  if k == CircuitComponentType.lamp:
+    return "LP"
+  if k == CircuitComponentType.ground:
+    return "GND"
+  return "W"
+
+compTitle(k: CircuitComponentType, isArabic: bool) -> String:
+  if k == CircuitComponentType.dcSource:
+    return (if isArabic: "بطارية DC" else: "DC Battery")
+  if k == CircuitComponentType.acSource:
+    return (if isArabic: "مصدر AC" else: "AC Source")
+  if k == CircuitComponentType.currentSource:
+    return (if isArabic: "مصدر تيار" else: "Current Src")
+  if k == CircuitComponentType.resistor:
+    return (if isArabic: "مقاومة" else: "Resistor")
+  if k == CircuitComponentType.capacitor:
+    return (if isArabic: "مكثف" else: "Capacitor")
+  if k == CircuitComponentType.inductor:
+    return (if isArabic: "ملف" else: "Inductor")
+  if k == CircuitComponentType.diode:
+    return (if isArabic: "دايود" else: "Diode")
+  if k == CircuitComponentType.led:
+    return (if isArabic: "مصباح LED" else: "LED")
+  if k == CircuitComponentType.switchComp:
+    return (if isArabic: "مفتاح" else: "Switch")
+  if k == CircuitComponentType.lamp:
+    return (if isArabic: "مصباح" else: "Lamp")
+  if k == CircuitComponentType.ground:
+    return (if isArabic: "أرضي 0V" else: "Ground")
+  return (if isArabic: "سلك" else: "Wire")
+
+compDefaultUnit(k: CircuitComponentType) -> String:
+  if k == CircuitComponentType.dcSource or k == CircuitComponentType.acSource:
+    return "V"
+  if k == CircuitComponentType.currentSource:
+    return "A"
+  if k == CircuitComponentType.resistor or k == CircuitComponentType.lamp:
+    return "Ω"
+  if k == CircuitComponentType.capacitor:
+    return "µF"
+  if k == CircuitComponentType.inductor:
+    return "mH"
+  if k == CircuitComponentType.diode or k == CircuitComponentType.led:
+    return "V"
+  return ""
+
+compDefaultValue(k: CircuitComponentType) -> double:
+  if k == CircuitComponentType.dcSource or k == CircuitComponentType.acSource:
+    return 10.0
+  if k == CircuitComponentType.currentSource:
+    return 1.0
+  if k == CircuitComponentType.resistor:
+    return 10.0
+  if k == CircuitComponentType.capacitor:
+    return 220.0
+  if k == CircuitComponentType.inductor:
+    return 50.0
+  if k == CircuitComponentType.diode:
+    return 0.7
+  if k == CircuitComponentType.led:
+    return 2.0
+  if k == CircuitComponentType.switchComp:
+    return 1.0
+  if k == CircuitComponentType.lamp:
+    return 12.0
+  return 0.0
+
+compDefaultColorHex(k: CircuitComponentType) -> String:
+  if k == CircuitComponentType.dcSource:
+    return "#22D3EE"
+  if k == CircuitComponentType.acSource:
+    return "#38BDF8"
+  if k == CircuitComponentType.currentSource:
+    return "#06B6D4"
+  if k == CircuitComponentType.resistor:
+    return "#34D399"
+  if k == CircuitComponentType.capacitor:
+    return "#A78BFA"
+  if k == CircuitComponentType.inductor:
+    return "#F59E0B"
+  if k == CircuitComponentType.diode:
+    return "#FB7185"
+  if k == CircuitComponentType.led:
+    return "#4ADE80"
+  if k == CircuitComponentType.switchComp:
+    return "#FBBF24"
+  if k == CircuitComponentType.lamp:
+    return "#FDE047"
+  if k == CircuitComponentType.ground:
+    return "#94A3B8"
+  return "#CBD5E1"
+
+compIsOneTerminal(k: CircuitComponentType) -> bool = k == CircuitComponentType.ground
+
+compHasEditableValue(k: CircuitComponentType) -> bool = k != CircuitComponentType.wire and k != CircuitComponentType.ground and k != CircuitComponentType.switchComp
+
+_fmtDisplayNum(v: double) -> String:
+  if (v - v.roundToDouble()).abs() < 1e-6:
+    return "{v.round()}"
+  if v.abs() >= 100.0:
+    return v.toStringAsFixed(1)
+  if v.abs() >= 10.0:
+    return v.toStringAsFixed(2).replaceFirst(RegExp(r"\.?0+$"), "")
+  return v.toStringAsFixed(3).replaceFirst(RegExp(r"\.?0+$"), "")
+
+/// عنصر كهربائي غير قابل للتعديل موضوع على الشبكة البيانية.
+class CircuitComponent:
+  id: String required
+  kind: CircuitComponentType required
+  p1: GridPoint required
+  p2: GridPoint required
+  value: double = 10.0
+  frequency: double = 5.0
+  phaseDeg: double = 0.0
+  closed: bool = true
+  caption: String = ""
+  colorHex: String = "#34D399"
+  probed: bool = false
+
+  property displayName: String:
+    get = if caption.trim().isNotEmpty: caption.trim() else: id
+
+  property formattedValue: String:
+    get:
+      if kind == CircuitComponentType.dcSource:
+        return "{_fmtDisplayNum(value)}V"
+      if kind == CircuitComponentType.acSource:
+        return "{_fmtDisplayNum(value)}V {_fmtDisplayNum(frequency)}Hz"
+      if kind == CircuitComponentType.currentSource:
+        return "{_fmtDisplayNum(value)}A"
+      if kind == CircuitComponentType.resistor or kind == CircuitComponentType.lamp:
+        return (if value >= 1000.0: "{_fmtDisplayNum(value / 1000.0)}kΩ" else: "{_fmtDisplayNum(value)}Ω")
+      if kind == CircuitComponentType.capacitor:
+        return (if value >= 1000.0: "{_fmtDisplayNum(value / 1000.0)}mF" else: "{_fmtDisplayNum(value)}µF")
+      if kind == CircuitComponentType.inductor:
+        return (if value >= 1000.0: "{_fmtDisplayNum(value / 1000.0)}H" else: "{_fmtDisplayNum(value)}mH")
+      if kind == CircuitComponentType.diode:
+        return "Vf {_fmtDisplayNum(value)}V"
+      if kind == CircuitComponentType.led:
+        return "LED {_fmtDisplayNum(value)}V"
+      if kind == CircuitComponentType.switchComp:
+        return (if closed: "ON" else: "OFF")
+      if kind == CircuitComponentType.ground:
+        return "GND"
+      return ""
+
+  toJson() -> Map<String, Object?>:
+    out = Map<String, Object?>()
+    out["id"] = id
+    out["type"] = compCodeName(kind)
+    out["x1"] = p1.x
+    out["y1"] = p1.y
+    out["x2"] = p2.x
+    out["y2"] = p2.y
+    out["value"] = value
+    if kind == CircuitComponentType.acSource:
+      out["frequency"] = frequency
+      if phaseDeg != 0.0:
+        out["phaseDeg"] = phaseDeg
+    if kind == CircuitComponentType.switchComp:
+      out["closed"] = closed
+    if caption.isNotEmpty:
+      out["label"] = caption
+    out["color"] = colorHex
+    if probed:
+      out["probed"] = true
+    return out
+
+copyComp(
+  base: CircuitComponent,
+  id: String? = null,
+  kind: CircuitComponentType? = null,
+  p1: GridPoint? = null,
+  p2: GridPoint? = null,
+  value: double? = null,
+  frequency: double? = null,
+  phaseDeg: double? = null,
+  closed: bool? = null,
+  caption: String? = null,
+  colorHex: String? = null,
+  probed: bool? = null
+) -> CircuitComponent:
+  return CircuitComponent(
+    id: id ?? base.id,
+    kind: kind ?? base.kind,
+    p1: p1 ?? base.p1,
+    p2: p2 ?? base.p2,
+    value: value ?? base.value,
+    frequency: frequency ?? base.frequency,
+    phaseDeg: phaseDeg ?? base.phaseDeg,
+    closed: closed ?? base.closed,
+    caption: caption ?? base.caption,
+    colorHex: colorHex ?? base.colorHex,
+    probed: probed ?? base.probed
+  )
+
+_qudsStr(raw: String) -> String:
+  escaped = raw.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\n", "\\n")
+  return "\"{escaped}\""
+
+_fmtQudsNum(v: double) -> String:
+  if (v - v.roundToDouble()).abs() < 1e-6:
+    return "{v.round()}.0"
+  return v.toStringAsFixed(4).replaceFirst(RegExp(r"0+$"), "").replaceFirst(RegExp(r"\.$"), ".0")
+
+/// مستند الدارة الكامل: يدعم التراجع والإعادة وتوليد كود قدس 1.2 ثنائي الاتجاه.
+class CircuitDocument:
+  var title: String = "Untitled Circuit"
+  var subtitle: String = ""
+  _components: List<CircuitComponent> = []
+  _namedNodes: Map<String, GridPoint> = Map<String, GridPoint>()
+
+  init(
+    this.title = "Untitled Circuit",
+    this.subtitle = "",
+    components: List<CircuitComponent>? = null,
+    namedNodes: Map<String, GridPoint>? = null
+  ):
+    if components != null:
+      for c in components:
+        _components.add(c)
+    if namedNodes != null:
+      for entry in namedNodes.entries:
+        _namedNodes[entry.key] = entry.value
+
+  property components: List<CircuitComponent>:
+    get = List<CircuitComponent>.of(_components)
+
+  property namedNodes: Map<String, GridPoint>:
+    get = Map<String, GridPoint>.of(_namedNodes)
+
+  clone() -> CircuitDocument:
+    return CircuitDocument(
+      title: title,
+      subtitle: subtitle,
+      components: _components,
+      namedNodes: _namedNodes
+    )
+
+  replaceFrom(other: CircuitDocument) -> void:
+    title = other.title
+    subtitle = other.subtitle
+    _components.clear()
+    _components.addAll(other._components)
+    _namedNodes.clear()
+    _namedNodes.addAll(other._namedNodes)
+
+  clear() -> void:
+    _components.clear()
+    _namedNodes.clear()
+
+  defineNamedNode(name: String, point: GridPoint) -> void:
+    clean = name.trim()
+    if clean.isEmpty:
+      return
+    _namedNodes[clean] = point
+
+  resolveNode(raw: Object?) -> GridPoint?:
+    if raw is GridPoint:
+      return raw
+    if raw is String:
+      hit = _namedNodes[raw.trim()]
+      if hit != null:
+        return hit
+      m = RegExp(r"^\(?\s*(-?\d+)\s*,\s*(-?\d+)\s*\)?$").firstMatch(raw)
+      if m != null:
+        g1 = m.group(1)
+        g2 = m.group(2)
+        if g1 != null and g2 != null:
+          return GridPoint(int.parse(g1), int.parse(g2))
+    if raw is List<Object?>:
+      if raw.length >= 2:
+        a = raw[0]
+        b = raw[1]
+        if a is num:
+          if b is num:
+            return GridPoint(a.round(), b.round())
+    return null
+
+  nameForPoint(p: GridPoint) -> String?:
+    for e in _namedNodes.entries:
+      if e.value == p:
+        return e.key
+    return null
+
+  byId(id: String) -> CircuitComponent?:
+    for c in _components:
+      if c.id == id:
+        return c
+    return null
+
+  nextIdFor(k: CircuitComponentType) -> String:
+    prefix = compIdPrefix(k)
+    var n: int = 1
+    while _components.any((c: CircuitComponent) -> c.id == "{prefix}{n}"):
+      n += 1
+    return "{prefix}{n}"
+
+  upsert(comp: CircuitComponent) -> void:
+    idx = _components.indexWhere((c: CircuitComponent) -> c.id == comp.id)
+    if idx >= 0:
+      _components[idx] = comp
+    else:
+      _components.add(comp)
+
+  remove(id: String) -> bool:
+    before = _components.length
+    _components.removeWhere((c: CircuitComponent) -> c.id == id)
+    return _components.length != before
+
+  rotate90(id: String) -> bool:
+    comp = byId(id)
+    if comp == null or compIsOneTerminal(comp.kind):
+      return false
+    mx = (comp.p1.x + comp.p2.x) / 2.0
+    my = (comp.p1.y + comp.p2.y) / 2.0
+    dx = comp.p1.x - mx
+    dy = comp.p1.y - my
+    np1 = GridPoint((mx - dy).round(), (my + dx).round())
+    np2 = GridPoint((mx + dy).round(), (my - dx).round())
+    if np1 == np2:
+      return false
+    upsert(copyComp(comp, p1: np1, p2: np2))
+    return true
+
+  flip(id: String) -> bool:
+    comp = byId(id)
+    if comp == null or compIsOneTerminal(comp.kind):
+      return false
+    upsert(copyComp(comp, p1: comp.p2, p2: comp.p1))
+    return true
+
+  moveBy(id: String, dx: int, dy: int) -> bool:
+    comp = byId(id)
+    if comp == null:
+      return false
+    delta = GridPoint(dx, dy)
+    upsert(copyComp(comp, p1: comp.p1 + delta, p2: comp.p2 + delta))
+    return true
+
+  _fmtPoint(p: GridPoint) -> String:
+    named = nameForPoint(p)
+    if named != null:
+      return _qudsStr(named)
+    return "[{p.x}, {p.y}]"
+
+  toQudsSource() -> String:
+    buf = StringBuffer()
+    buf.writeln("# Quds Circuit Lab — Generated Quds 1.2 Circuit Script")
+    buf.writeln("# Edit values, add loops or sweeps, and press Run to simulate!")
+    buf.writeln("use host:circuit as c")
+    buf.writeln()
+    buf.writeln("c.clear()")
+
+    if title.trim().isNotEmpty:
+      buf.writeln("c.title({_qudsStr(title)}, subtitle: {_qudsStr(subtitle)})")
+
+    if _namedNodes.isNotEmpty:
+      buf.writeln()
+      buf.writeln("# Named schematic nodes")
+      for entry in _namedNodes.entries:
+        buf.writeln("c.node({_qudsStr(entry.key)}, {entry.value.x}, {entry.value.y})")
+
+    if _components.isNotEmpty:
+      buf.writeln()
+      buf.writeln("# Circuit components")
+      for comp in _components:
+        p1Str = _fmtPoint(comp.p1)
+        p2Str = _fmtPoint(comp.p2)
+        var extras: List<String> = []
+        if comp.caption.isNotEmpty and comp.caption != comp.id:
+          extras.add("label: {_qudsStr(comp.caption)}")
+        if comp.colorHex != compDefaultColorHex(comp.kind):
+          extras.add("color: {_qudsStr(comp.colorHex)}")
+        if comp.probed:
+          extras.add("probed: true")
+        tail = if extras.isEmpty: "" else: ", {extras.join(', ')}"
+        idQ = _qudsStr(comp.id)
+        valS = _fmtQudsNum(comp.value)
+
+        if comp.kind == CircuitComponentType.dcSource:
+          buf.writeln("c.battery({idQ}, {p1Str}, {p2Str}, voltage: {valS}{tail})")
+        else if comp.kind == CircuitComponentType.acSource:
+          buf.writeln("c.acSource({idQ}, {p1Str}, {p2Str}, voltage: {valS}, freq: {_fmtQudsNum(comp.frequency)}{tail})")
+        else if comp.kind == CircuitComponentType.currentSource:
+          buf.writeln("c.currentSource({idQ}, {p1Str}, {p2Str}, current: {valS}{tail})")
+        else if comp.kind == CircuitComponentType.resistor:
+          buf.writeln("c.resistor({idQ}, {p1Str}, {p2Str}, ohms: {valS}{tail})")
+        else if comp.kind == CircuitComponentType.capacitor:
+          buf.writeln("c.capacitor({idQ}, {p1Str}, {p2Str}, uF: {valS}{tail})")
+        else if comp.kind == CircuitComponentType.inductor:
+          buf.writeln("c.inductor({idQ}, {p1Str}, {p2Str}, mH: {valS}{tail})")
+        else if comp.kind == CircuitComponentType.diode:
+          buf.writeln("c.diode({idQ}, {p1Str}, {p2Str}, vf: {valS}{tail})")
+        else if comp.kind == CircuitComponentType.led:
+          buf.writeln("c.led({idQ}, {p1Str}, {p2Str}, vf: {valS}{tail})")
+        else if comp.kind == CircuitComponentType.switchComp:
+          buf.writeln("c.switchComp({idQ}, {p1Str}, {p2Str}, closed: {comp.closed}{tail})")
+        else if comp.kind == CircuitComponentType.lamp:
+          buf.writeln("c.lamp({idQ}, {p1Str}, {p2Str}, ohms: {valS}{tail})")
+        else if comp.kind == CircuitComponentType.ground:
+          buf.writeln("c.ground({p1Str}, id: {idQ})")
+        else:
+          buf.writeln("c.wire({p1Str}, {p2Str}, id: {idQ})")
+
+    buf.writeln()
+    buf.writeln("# Run DC operating-point analysis & print summary")
+    buf.writeln("res = c.solve()")
+    buf.writeln("it = res[\"totalCurrent\"]")
+    buf.writeln("req = res[\"req\"]")
+    buf.writeln("pwr = res[\"totalPower\"]")
+    buf.writeln(r'print "I_total = {it} A | R_eq = {req} Ω | P = {pwr} W"')
+    return buf.toString()

@@ -1,0 +1,882 @@
+# المحاكي الفيزيائي الكامل للدارات الكهربائية (MNA + دايود لاخطي + محاكاة زمنية Backward-Euler + مسح بارامتري + اشتقاق المعادلات) — 100% قدس
+use dart:math as math
+use dart:typed_data
+use circuit_model
+
+class BranchSolution:
+  componentId: String required
+  current: double required
+  voltageDrop: double required
+  power: double required
+  v1: double required
+  v2: double required
+  conducting: bool = true
+
+class CalculationEquation:
+  expression: String required
+  colorHex: String = "#38BDF8"
+  noteEn: String? = null
+  noteAr: String? = null
+
+class CalculationStep:
+  index: int required
+  titleEn: String required
+  titleAr: String required
+  equations: List<CalculationEquation> required
+
+_roundPlaces(v: double, places: int) -> double:
+  if not v.isFinite:
+    return 0.0
+  p = math.pow(10, places).toDouble()
+  return (v * p).roundToDouble() / p
+
+class CircuitDcResult:
+  converged: bool required
+  nodeVoltages: Map<String, double> required
+  pointVoltages: Map<GridPoint, double> required
+  branches: Map<String, BranchSolution> required
+  totalCurrent: double required
+  equivalentResistance: double required
+  totalPower: double required
+  sourceVoltage: double required
+  groundPoint: GridPoint? = null
+  steps: List<CalculationStep> = []
+  warnings: List<String> = []
+
+  branch(id: String) -> BranchSolution? = branches[id]
+
+  toQudsSummaryMap() -> Map<Object?, Object?>:
+    nodesMap = Map<Object?, Object?>()
+    for e in nodeVoltages.entries:
+      nodesMap[e.key] = _roundPlaces(e.value, 4)
+
+    branchesMap = Map<Object?, Object?>()
+    for e in branches.entries:
+      bMap = Map<Object?, Object?>()
+      bMap["current"] = _roundPlaces(e.value.current, 4)
+      bMap["voltage"] = _roundPlaces(e.value.voltageDrop, 4)
+      bMap["power"] = _roundPlaces(e.value.power, 4)
+      bMap["conducting"] = e.value.conducting
+      branchesMap[e.key] = bMap
+
+    out = Map<Object?, Object?>()
+    out["converged"] = converged
+    out["totalCurrent"] = _roundPlaces(totalCurrent, 4)
+    out["req"] = if equivalentResistance.isFinite: _roundPlaces(equivalentResistance, 4) else: 0.0
+    out["totalPower"] = _roundPlaces(totalPower, 4)
+    out["sourceVoltage"] = _roundPlaces(sourceVoltage, 4)
+    out["warnings"] = List<Object?>.of(warnings)
+    out["nodes"] = nodesMap
+    out["branches"] = branchesMap
+    return out
+
+class CircuitTransientResult:
+  timeAxis: Float64List required
+  duration: double required
+  dt: double required
+  branchCurrents: Map<String, Float64List> required
+  branchVoltages: Map<String, Float64List> required
+  nodeVoltages: Map<String, Float64List> required
+  channelColors: Map<String, String> required
+  channelLabels: Map<String, String> required
+
+  property sampleCount: int:
+    get = timeAxis.length
+
+class CircuitSweepResult:
+  componentId: String required
+  probeId: String required
+  parameterValues: Float64List required
+  probeCurrents: Float64List required
+  totalCurrents: Float64List required
+  totalPowers: Float64List required
+  unit: String required
+
+class _Topology:
+  allPoints: List<GridPoint> required
+  pointToNet: Map<GridPoint, int> required
+  netCount: int required
+  groundPoint: GridPoint required
+
+  netOf(p: GridPoint) -> int = pointToNet[p] ?? 0
+
+class _MnaSolution:
+  nodeVoltages: Float64List required
+  vSourceCurrents: Map<String, double> required
+
+  voltageAt(netId: int) -> double:
+    if netId >= 0 and netId < nodeVoltages.length:
+      return nodeVoltages[netId]
+    return 0.0
+
+class _UnionFind:
+  _parent: List<int> = []
+
+  init(n: int):
+    for i in 0..<n:
+      _parent.add(i)
+
+  find(start: int) -> int:
+    var x: int = start
+    while _parent[x] != x:
+      _parent[x] = _parent[_parent[x]]
+      x = _parent[x]
+    return x
+
+  union(a: int, b: int) -> void:
+    ra = find(a)
+    rb = find(b)
+    if ra != rb:
+      _parent[rb] = ra
+
+const _wireResistance: double = 1e-4
+const _switchClosedR: double = 1e-3
+const _switchOpenR: double = 1e9
+const _diodeOnR: double = 0.5
+const _diodeOffR: double = 1e7
+const _capDcR: double = 1e9
+const _indDcR: double = 1e-3
+const _gMin: double = 1e-12
+
+_fmtCompact(v: double) -> String:
+  if not v.isFinite:
+    return "∞"
+  if v.abs() < 1e-6:
+    return "0"
+  if (v - v.roundToDouble()).abs() < 1e-3:
+    return "{v.round()}"
+  return v.toStringAsFixed(2).replaceFirst(RegExp(r"\.?0+$"), "")
+
+_gaussianElimination(a: List<Float64List>, b: Float64List) -> Float64List?:
+  n = b.length
+  m = List<Float64List>.generate(n, (i: int) -> Float64List.fromList(a[i]))
+  rhs = Float64List.fromList(b)
+
+  for col in 0..<n:
+    var pivotRow: int = col
+    var maxAbs: double = m[col][col].abs()
+    var r: int = col + 1
+    while r < n:
+      v = m[r][col].abs()
+      if v > maxAbs:
+        maxAbs = v
+        pivotRow = r
+      r += 1
+    if maxAbs < 1e-15:
+      return null
+
+    if pivotRow != col:
+      tmpRow = m[col]
+      m[col] = m[pivotRow]
+      m[pivotRow] = tmpRow
+      tmpVal = rhs[col]
+      rhs[col] = rhs[pivotRow]
+      rhs[pivotRow] = tmpVal
+
+    pivot = m[col][col]
+    var row: int = col + 1
+    while row < n:
+      factor = m[row][col] / pivot
+      if factor != 0.0:
+        m[row][col] = 0.0
+        var k: int = col + 1
+        while k < n:
+          m[row][k] = m[row][k] - factor * m[col][k]
+          k += 1
+        rhs[row] = rhs[row] - factor * rhs[col]
+      row += 1
+
+  x = Float64List(n)
+  var backRow: int = n - 1
+  while backRow >= 0:
+    var sum: double = rhs[backRow]
+    var k: int = backRow + 1
+    while k < n:
+      sum = sum - m[backRow][k] * x[k]
+      k += 1
+    x[backRow] = sum / m[backRow][backRow]
+    if not x[backRow].isFinite:
+      return null
+    backRow -= 1
+  return x
+
+/// محاكي دارات كهربائية عام يعتمد التحليل العقدي المعدّل (MNA) مع حل لاخطي للدايود وتكامل زمني Backward-Euler.
+class CircuitSolver:
+  init()
+
+  solveDc(doc: CircuitDocument) -> CircuitDcResult:
+    comps = doc.components
+    if comps.isEmpty:
+      return CircuitDcResult(
+        converged: true,
+        nodeVoltages: Map<String, double>(),
+        pointVoltages: Map<GridPoint, double>(),
+        branches: Map<String, BranchSolution>(),
+        totalCurrent: 0.0,
+        equivalentResistance: 0.0,
+        totalPower: 0.0,
+        sourceVoltage: 0.0,
+        groundPoint: null,
+        steps: []
+      )
+
+    topo = _buildTopology(doc)
+    diodeStates = Map<String, bool>()
+    for c in comps:
+      if c.kind == CircuitComponentType.diode or c.kind == CircuitComponentType.led:
+        diodeStates[c.id] = true
+
+    var sol: _MnaSolution? = null
+    var converged: bool = true
+
+    for iter in 0..<24:
+      sol = _solveLinearMna(
+        topo: topo,
+        comps: comps,
+        diodeConducting: diodeStates,
+        timeSec: 0.0,
+        isTransient: false
+      )
+      if sol == null:
+        converged = false
+        break
+
+      var changed: bool = false
+      for c in comps:
+        if c.kind != CircuitComponentType.diode and c.kind != CircuitComponentType.led:
+          continue
+        v1 = sol.voltageAt(topo.netOf(c.p1))
+        v2 = sol.voltageAt(topo.netOf(c.p2))
+        vd = v1 - v2
+        wasOn = diodeStates[c.id] ?? true
+        nowOn = vd >= c.value - 1e-4
+        if nowOn != wasOn:
+          diodeStates[c.id] = nowOn
+          changed = true
+      if not changed:
+        break
+
+    if sol == null:
+      return CircuitDcResult(
+        converged: false,
+        nodeVoltages: Map<String, double>(),
+        pointVoltages: Map<GridPoint, double>(),
+        branches: Map<String, BranchSolution>(),
+        totalCurrent: 0.0,
+        equivalentResistance: double.infinity,
+        totalPower: 0.0,
+        sourceVoltage: 0.0,
+        groundPoint: topo.groundPoint,
+        steps: [],
+        warnings: ["Singular circuit matrix — check for short-circuited voltage sources."]
+      )
+
+    solvedSol = sol!
+    branches = _extractBranches(
+      topo: topo,
+      comps: comps,
+      sol: solvedSol,
+      diodeConducting: diodeStates,
+      isTransient: false
+    )
+
+    pointVoltages = Map<GridPoint, double>()
+    for pt in topo.allPoints:
+      pointVoltages[pt] = solvedSol.voltageAt(topo.netOf(pt))
+
+    nodeVoltages = Map<String, double>()
+    for entry in doc.namedNodes.entries:
+      nodeVoltages[entry.key] = solvedSol.voltageAt(topo.netOf(entry.value))
+    if nodeVoltages.isEmpty:
+      for i in 0..<topo.netCount:
+        nodeKey = if i == 0: "GND" else: "N{i}"
+        nodeVoltages[nodeKey] = solvedSol.voltageAt(i)
+
+    var sourceVoltage: double = 0.0
+    var totalCurrent: double = 0.0
+    var totalPower: double = 0.0
+    var warnings: List<String> = []
+
+    for c in comps:
+      b = branches[c.id]
+      if b == null:
+        continue
+      if c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+        delivered = -b.power
+        if c.kind == CircuitComponentType.dcSource and sourceVoltage == 0.0:
+          sourceVoltage = c.value.abs()
+        totalCurrent += b.current.abs()
+        if delivered > 0.0:
+          totalPower += delivered
+        if b.current.abs() > 500.0:
+          warnings.add("Short-circuit warning on {c.displayName} ({b.current.abs().toStringAsFixed(1)} A)!")
+      else if c.kind == CircuitComponentType.currentSource:
+        totalCurrent += c.value.abs()
+        delivered = -b.power
+        if delivered > 0.0:
+          totalPower += delivered
+
+    if sourceVoltage == 0.0:
+      for c in comps:
+        if c.kind == CircuitComponentType.acSource:
+          sourceVoltage = c.value.abs()
+          break
+
+    req = if sourceVoltage > 1e-9 and totalCurrent > 1e-9: sourceVoltage / totalCurrent else: double.infinity
+
+    steps = _buildCalculationSteps(
+      doc: doc,
+      topo: topo,
+      sol: solvedSol,
+      branches: branches,
+      sourceVoltage: sourceVoltage,
+      totalCurrent: totalCurrent,
+      req: req,
+      totalPower: totalPower
+    )
+
+    return CircuitDcResult(
+      converged: converged,
+      nodeVoltages: nodeVoltages,
+      pointVoltages: pointVoltages,
+      branches: branches,
+      totalCurrent: totalCurrent,
+      equivalentResistance: req,
+      totalPower: totalPower,
+      sourceVoltage: sourceVoltage,
+      groundPoint: topo.groundPoint,
+      steps: steps,
+      warnings: warnings
+    )
+
+  solveTransient(
+    doc: CircuitDocument,
+    duration: double = 0.4,
+    steps: int = 200
+  ) -> CircuitTransientResult:
+    safeSteps = steps.clamp(16, 2000).toInt()
+    safeDuration = duration.clamp(0.001, 20.0).toDouble()
+    dt = safeDuration / safeSteps
+    comps = doc.components
+
+    timeAxis = Float64List(safeSteps)
+    branchCurrents = Map<String, Float64List>()
+    branchVoltages = Map<String, Float64List>()
+    channelColors = Map<String, String>()
+    channelLabels = Map<String, String>()
+
+    for c in comps:
+      if c.kind == CircuitComponentType.ground:
+        continue
+      branchCurrents[c.id] = Float64List(safeSteps)
+      branchVoltages[c.id] = Float64List(safeSteps)
+      channelColors[c.id] = c.colorHex
+      channelLabels[c.id] = c.displayName
+
+    nodeVoltages = Map<String, Float64List>()
+    for name in doc.namedNodes.keys:
+      nodeVoltages[name] = Float64List(safeSteps)
+
+    if comps.isEmpty:
+      return CircuitTransientResult(
+        timeAxis: timeAxis,
+        duration: safeDuration,
+        dt: dt,
+        branchCurrents: branchCurrents,
+        branchVoltages: branchVoltages,
+        nodeVoltages: nodeVoltages,
+        channelColors: channelColors,
+        channelLabels: channelLabels
+      )
+
+    topo = _buildTopology(doc)
+    capVoltages = Map<String, double>()
+    indCurrents = Map<String, double>()
+    diodeStates = Map<String, bool>()
+    for c in comps:
+      if c.kind == CircuitComponentType.capacitor:
+        capVoltages[c.id] = 0.0
+      else if c.kind == CircuitComponentType.inductor:
+        indCurrents[c.id] = 0.0
+      else if c.kind == CircuitComponentType.diode or c.kind == CircuitComponentType.led:
+        diodeStates[c.id] = true
+
+    for s in 0..<safeSteps:
+      t = s * dt
+      timeAxis[s] = t
+
+      var sol: _MnaSolution? = null
+      for iter in 0..<12:
+        sol = _solveLinearMna(
+          topo: topo,
+          comps: comps,
+          diodeConducting: diodeStates,
+          timeSec: t,
+          isTransient: true,
+          dt: dt,
+          capPrevVoltages: capVoltages,
+          indPrevCurrents: indCurrents
+        )
+        if sol == null:
+          break
+        var changed: bool = false
+        for c in comps:
+          if c.kind != CircuitComponentType.diode and c.kind != CircuitComponentType.led:
+            continue
+          vd = sol.voltageAt(topo.netOf(c.p1)) - sol.voltageAt(topo.netOf(c.p2))
+          nowOn = vd >= c.value - 1e-4
+          if nowOn != (diodeStates[c.id] ?? true):
+            diodeStates[c.id] = nowOn
+            changed = true
+        if not changed:
+          break
+
+      if sol == null:
+        continue
+
+      solvedSol = sol!
+      stepBranches = _extractBranches(
+        topo: topo,
+        comps: comps,
+        sol: solvedSol,
+        diodeConducting: diodeStates,
+        isTransient: true,
+        dt: dt,
+        capPrevVoltages: capVoltages,
+        indPrevCurrents: indCurrents
+      )
+
+      for c in comps:
+        b = stepBranches[c.id]
+        if b == null:
+          continue
+        bc = branchCurrents[c.id]
+        if bc != null:
+          bc[s] = b.current
+        bv = branchVoltages[c.id]
+        if bv != null:
+          bv[s] = b.voltageDrop
+        if c.kind == CircuitComponentType.capacitor:
+          capVoltages[c.id] = b.voltageDrop
+        else if c.kind == CircuitComponentType.inductor:
+          indCurrents[c.id] = b.current
+
+      for entry in doc.namedNodes.entries:
+        nv = nodeVoltages[entry.key]
+        if nv != null:
+          nv[s] = sol.voltageAt(topo.netOf(entry.value))
+
+    return CircuitTransientResult(
+      timeAxis: timeAxis,
+      duration: safeDuration,
+      dt: dt,
+      branchCurrents: branchCurrents,
+      branchVoltages: branchVoltages,
+      nodeVoltages: nodeVoltages,
+      channelColors: channelColors,
+      channelLabels: channelLabels
+    )
+
+  sweepParameter(
+    doc: CircuitDocument,
+    componentId: String required,
+    from: double required,
+    to: double required,
+    steps: int = 25,
+    probeId: String? = null
+  ) -> CircuitSweepResult:
+    target = doc.byId(componentId)
+    if target == null:
+      throw ArgumentError("Component \"{componentId}\" not found for sweep.")
+    count = steps.clamp(2, 200).toInt()
+    paramVals = Float64List(count)
+    probeCurr = Float64List(count)
+    totalCurr = Float64List(count)
+    totalPwr = Float64List(count)
+    resolvedProbe = probeId ?? componentId
+
+    clone = doc.clone()
+    for i in 0..<count:
+      frac = i / (count - 1)
+      v = from + (to - from) * frac
+      paramVals[i] = v
+      clone.upsert(copyComp(target, value: v))
+      dc = solveDc(clone)
+      totalCurr[i] = dc.totalCurrent
+      totalPwr[i] = dc.totalPower
+      pb = dc.branch(resolvedProbe)
+      probeCurr[i] = if pb != null: pb.current.abs() else: 0.0
+
+    return CircuitSweepResult(
+      componentId: componentId,
+      probeId: resolvedProbe,
+      parameterValues: paramVals,
+      probeCurrents: probeCurr,
+      totalCurrents: totalCurr,
+      totalPowers: totalPwr,
+      unit: compDefaultUnit(target.kind)
+    )
+
+  _buildTopology(doc: CircuitDocument) -> _Topology:
+    pointSet = Set<GridPoint>()
+    for c in doc.components:
+      pointSet.add(c.p1)
+      if not compIsOneTerminal(c.kind):
+        pointSet.add(c.p2)
+    for p in doc.namedNodes.values:
+      pointSet.add(p)
+
+    var groundPoint: GridPoint? = null
+    for c in doc.components:
+      if c.kind == CircuitComponentType.ground:
+        groundPoint = c.p1
+        break
+    if groundPoint == null:
+      for c in doc.components:
+        if c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+          groundPoint = c.p2
+          break
+    finalGround = groundPoint ?? (if pointSet.isNotEmpty: pointSet.first else: GridPoint(0, 0))
+
+    pointToNet = Map<GridPoint, int>()
+    pointToNet[finalGround] = 0
+    var nextId: int = 1
+    sortedPoints = pointSet.toList()
+    sortedPoints.sort((a: GridPoint, b: GridPoint) -> if a.y != b.y: a.y.compareTo(b.y) else: a.x.compareTo(b.x))
+    for pt in sortedPoints:
+      if not pointToNet.containsKey(pt):
+        pointToNet[pt] = nextId
+        nextId += 1
+
+    return _Topology(
+      allPoints: sortedPoints,
+      pointToNet: pointToNet,
+      netCount: nextId,
+      groundPoint: finalGround
+    )
+
+  _solveLinearMna(
+    topo: _Topology required,
+    comps: List<CircuitComponent> required,
+    diodeConducting: Map<String, bool> required,
+    timeSec: double required,
+    isTransient: bool required,
+    dt: double = 0.002,
+    capPrevVoltages: Map<String, double>? = null,
+    indPrevCurrents: Map<String, double>? = null
+  ) -> _MnaSolution?:
+    nNodes = topo.netCount - 1
+    var vSources: List<CircuitComponent> = []
+    for c in comps:
+      if c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+        vSources.add(c)
+    dim = nNodes + vSources.length
+    if dim == 0:
+      return _MnaSolution(
+        nodeVoltages: Float64List(topo.netCount),
+        vSourceCurrents: Map<String, double>()
+      )
+
+    a = List<Float64List>.generate(dim, (idx: int) -> Float64List(dim))
+    z = Float64List(dim)
+
+    for i in 0..<nNodes:
+      a[i][i] = a[i][i] + _gMin
+
+    stampConductance = (n1: int, n2: int, g: double) -> :
+      if n1 > 0:
+        a[n1 - 1][n1 - 1] = a[n1 - 1][n1 - 1] + g
+      if n2 > 0:
+        a[n2 - 1][n2 - 1] = a[n2 - 1][n2 - 1] + g
+      if n1 > 0 and n2 > 0:
+        a[n1 - 1][n2 - 1] = a[n1 - 1][n2 - 1] - g
+        a[n2 - 1][n1 - 1] = a[n2 - 1][n1 - 1] - g
+
+    stampCurrent = (n1: int, n2: int, iVal: double) -> :
+      if n1 > 0:
+        z[n1 - 1] = z[n1 - 1] - iVal
+      if n2 > 0:
+        z[n2 - 1] = z[n2 - 1] + iVal
+
+    var vIdx: int = 0
+    for c in comps:
+      n1 = topo.netOf(c.p1)
+      n2 = topo.netOf(c.p2)
+
+      if c.kind == CircuitComponentType.ground:
+        continue
+      else if c.kind == CircuitComponentType.wire:
+        stampConductance(n1, n2, 1.0 / _wireResistance)
+      else if c.kind == CircuitComponentType.resistor or c.kind == CircuitComponentType.lamp:
+        r = math.max<double>(1e-4, c.value.abs())
+        stampConductance(n1, n2, 1.0 / r)
+      else if c.kind == CircuitComponentType.switchComp:
+        r = if c.closed: _switchClosedR else: _switchOpenR
+        stampConductance(n1, n2, 1.0 / r)
+      else if c.kind == CircuitComponentType.currentSource:
+        stampCurrent(n1, n2, c.value)
+      else if c.kind == CircuitComponentType.capacitor:
+        if not isTransient:
+          stampConductance(n1, n2, 1.0 / _capDcR)
+        else:
+          farads = math.max<double>(1e-12, c.value.abs() * 1e-6)
+          geq = farads / dt
+          vPrev = if capPrevVoltages != null: (capPrevVoltages[c.id] ?? 0.0) else: 0.0
+          stampConductance(n1, n2, geq)
+          stampCurrent(n1, n2, -geq * vPrev)
+      else if c.kind == CircuitComponentType.inductor:
+        if not isTransient:
+          stampConductance(n1, n2, 1.0 / _indDcR)
+        else:
+          henrys = math.max<double>(1e-9, c.value.abs() * 1e-3)
+          geq = dt / henrys
+          iPrev = if indPrevCurrents != null: (indPrevCurrents[c.id] ?? 0.0) else: 0.0
+          stampConductance(n1, n2, geq)
+          stampCurrent(n1, n2, iPrev)
+      else if c.kind == CircuitComponentType.diode or c.kind == CircuitComponentType.led:
+        isOn = diodeConducting[c.id] ?? true
+        if isOn:
+          g = 1.0 / _diodeOnR
+          stampConductance(n1, n2, g)
+          stampCurrent(n1, n2, -g * c.value)
+        else:
+          stampConductance(n1, n2, 1.0 / _diodeOffR)
+      else if c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+        row = nNodes + vIdx
+        if n1 > 0:
+          a[n1 - 1][row] = a[n1 - 1][row] + 1.0
+          a[row][n1 - 1] = a[row][n1 - 1] + 1.0
+        if n2 > 0:
+          a[n2 - 1][row] = a[n2 - 1][row] - 1.0
+          a[row][n2 - 1] = a[row][n2 - 1] - 1.0
+        a[row][row] = a[row][row] - 1e-6
+        var vVal: double = c.value
+        if c.kind == CircuitComponentType.acSource:
+          phaseRad = c.phaseDeg * math.pi / 180.0
+          vVal = if isTransient: c.value * math.sin(2.0 * math.pi * c.frequency * timeSec + phaseRad) else: c.value * math.cos(phaseRad)
+        z[row] = vVal
+        vIdx += 1
+
+    x = _gaussianElimination(a, z)
+    if x == null:
+      return null
+
+    voltages = Float64List(topo.netCount)
+    for i in 0..<nNodes:
+      voltages[i + 1] = x[i]
+
+    vCurrents = Map<String, double>()
+    for i in 0..<vSources.length:
+      vCurrents[vSources[i].id] = x[nNodes + i]
+
+    return _MnaSolution(nodeVoltages: voltages, vSourceCurrents: vCurrents)
+
+  _extractBranches(
+    topo: _Topology required,
+    comps: List<CircuitComponent> required,
+    sol: _MnaSolution required,
+    diodeConducting: Map<String, bool> required,
+    isTransient: bool required,
+    dt: double = 0.002,
+    capPrevVoltages: Map<String, double>? = null,
+    indPrevCurrents: Map<String, double>? = null
+  ) -> Map<String, BranchSolution>:
+    out = Map<String, BranchSolution>()
+    for c in comps:
+      if c.kind == CircuitComponentType.ground:
+        continue
+      v1 = sol.voltageAt(topo.netOf(c.p1))
+      v2 = sol.voltageAt(topo.netOf(c.p2))
+      dv = v1 - v2
+
+      var current: double = 0.0
+      var conducting: bool = true
+
+      if c.kind == CircuitComponentType.wire:
+        current = dv / _wireResistance
+      else if c.kind == CircuitComponentType.resistor or c.kind == CircuitComponentType.lamp:
+        current = dv / math.max<double>(1e-4, c.value.abs())
+      else if c.kind == CircuitComponentType.switchComp:
+        conducting = c.closed
+        current = dv / (if c.closed: _switchClosedR else: _switchOpenR)
+      else if c.kind == CircuitComponentType.currentSource:
+        current = c.value
+      else if c.kind == CircuitComponentType.capacitor:
+        if not isTransient:
+          current = dv / _capDcR
+        else:
+          farads = math.max<double>(1e-12, c.value.abs() * 1e-6)
+          vPrev = if capPrevVoltages != null: (capPrevVoltages[c.id] ?? 0.0) else: 0.0
+          current = (farads / dt) * (dv - vPrev)
+      else if c.kind == CircuitComponentType.inductor:
+        if not isTransient:
+          current = dv / _indDcR
+        else:
+          henrys = math.max<double>(1e-9, c.value.abs() * 1e-3)
+          iPrev = if indPrevCurrents != null: (indPrevCurrents[c.id] ?? 0.0) else: 0.0
+          current = iPrev + (dt / henrys) * dv
+      else if c.kind == CircuitComponentType.diode or c.kind == CircuitComponentType.led:
+        conducting = diodeConducting[c.id] ?? false
+        current = if conducting: (dv - c.value) / _diodeOnR else: dv / _diodeOffR
+      else if c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+        current = sol.vSourceCurrents[c.id] ?? 0.0
+
+      if current.abs() < 1e-9:
+        current = 0.0
+      cleanDv = if dv.abs() < 1e-9: 0.0 else: dv
+      out[c.id] = BranchSolution(
+        componentId: c.id,
+        current: current,
+        voltageDrop: cleanDv,
+        power: cleanDv * current,
+        v1: v1,
+        v2: v2,
+        conducting: conducting
+      )
+    return out
+
+  _buildCalculationSteps(
+    doc: CircuitDocument required,
+    topo: _Topology required,
+    sol: _MnaSolution required,
+    branches: Map<String, BranchSolution> required,
+    sourceVoltage: double required,
+    totalCurrent: double required,
+    req: double required,
+    totalPower: double required
+  ) -> List<CalculationStep>:
+    var steps: List<CalculationStep> = []
+
+    uf = _UnionFind(topo.netCount)
+    for c in doc.components:
+      if c.kind == CircuitComponentType.wire:
+        uf.union(topo.netOf(c.p1), topo.netOf(c.p2))
+
+    rootLabels = Map<int, String>()
+    for entry in doc.namedNodes.entries:
+      rootLabels[uf.find(topo.netOf(entry.value))] = entry.key
+    gndRoot = uf.find(0)
+    if not rootLabels.containsKey(gndRoot):
+      rootLabels[gndRoot] = "0V"
+
+    sourceRoots = Set<int>()
+    sourceRoots.add(gndRoot)
+    for c in doc.components:
+      if c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+        sourceRoots.add(uf.find(topo.netOf(c.p1)))
+        sourceRoots.add(uf.find(topo.netOf(c.p2)))
+
+    var kclEqs: List<CalculationEquation> = []
+    visitedRoots = Set<int>()
+    for pt in topo.allPoints:
+      root = uf.find(topo.netOf(pt))
+      if sourceRoots.contains(root) or not visitedRoots.add(root):
+        continue
+      nodeName = rootLabels[root] ?? "N{root}"
+      var terms: List<String> = []
+      for c in doc.components:
+        if c.kind != CircuitComponentType.resistor and c.kind != CircuitComponentType.lamp:
+          continue
+        r1 = uf.find(topo.netOf(c.p1))
+        r2 = uf.find(topo.netOf(c.p2))
+        if r1 != root and r2 != root:
+          continue
+        other = if r1 == root: r2 else: r1
+        rText = _fmtCompact(c.value)
+        if other == gndRoot:
+          terms.add("(V_{nodeName})/{rText}")
+        else if sourceRoots.contains(other):
+          vKnown = sol.voltageAt(other)
+          terms.add("(V_{nodeName} - {_fmtCompact(vKnown)})/{rText}")
+        else:
+          otherName = rootLabels[other] ?? "N{other}"
+          terms.add("(V_{nodeName} - V_{otherName})/{rText}")
+      if terms.isNotEmpty:
+        vSolved = sol.voltageAt(topo.netOf(pt))
+        kclEqs.add(CalculationEquation(
+          expression: "{nodeName}:  {terms.join(' + ')} = 0   ⇒   V_{nodeName} = {_fmtCompact(vSolved)} V",
+          colorHex: "#34D399"
+        ))
+
+    if kclEqs.isEmpty:
+      seenNodes = Set<int>()
+      for entry in doc.namedNodes.entries:
+        root = uf.find(topo.netOf(entry.value))
+        if not seenNodes.add(root):
+          continue
+        v = sol.voltageAt(topo.netOf(entry.value))
+        kclEqs.add(CalculationEquation(
+          expression: "V_{entry.key} = {_fmtCompact(v)} V",
+          colorHex: "#38BDF8"
+        ))
+
+    if kclEqs.isNotEmpty:
+      steps.add(CalculationStep(
+        index: 1,
+        titleEn: "STEP 1 : KCL & NODE VOLTAGES",
+        titleAr: "الخطوة 1 : معادلات كيرشوف وجهود العقد (KCL)",
+        equations: kclEqs
+      ))
+
+    var branchEqs: List<CalculationEquation> = []
+    for c in doc.components:
+      if c.kind == CircuitComponentType.wire or c.kind == CircuitComponentType.ground or c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+        continue
+      b = branches[c.id]
+      if b == null:
+        continue
+      if c.kind == CircuitComponentType.resistor or c.kind == CircuitComponentType.lamp:
+        branchEqs.add(CalculationEquation(
+          expression: "I({c.displayName}) = {_fmtCompact(b.voltageDrop.abs())}V / {_fmtCompact(c.value)}Ω = {_fmtCompact(b.current.abs())} A",
+          colorHex: c.colorHex
+        ))
+      else if c.kind == CircuitComponentType.led or c.kind == CircuitComponentType.diode:
+        stateStr = if b.conducting: "ON" else: "OFF"
+        branchEqs.add(CalculationEquation(
+          expression: "I({c.displayName}) = {_fmtCompact(b.current.abs())} A  [{stateStr}, ΔV = {_fmtCompact(b.voltageDrop)}V]",
+          colorHex: c.colorHex
+        ))
+      else if c.kind == CircuitComponentType.switchComp:
+        swState = if c.closed: "CLOSED" else: "OPEN"
+        branchEqs.add(CalculationEquation(
+          expression: "{c.displayName} [{swState}]  ⇒  I = {_fmtCompact(b.current.abs())} A",
+          colorHex: c.colorHex
+        ))
+      else:
+        branchEqs.add(CalculationEquation(
+          expression: "{c.displayName}: ΔV = {_fmtCompact(b.voltageDrop)}V,  I = {_fmtCompact(b.current.abs())} A",
+          colorHex: c.colorHex
+        ))
+
+    if branchEqs.isNotEmpty:
+      stepNo = steps.length + 1
+      steps.add(CalculationStep(
+        index: stepNo,
+        titleEn: "STEP {stepNo} : BRANCH CURRENTS (OHM'S LAW)",
+        titleAr: "الخطوة {stepNo} : تيارات الفروع (قانون أوم)",
+        equations: branchEqs
+      ))
+
+    var finalEqs: List<CalculationEquation> = []
+    finalEqs.add(CalculationEquation(
+      expression: "I_T = {_fmtCompact(totalCurrent)} A",
+      colorHex: "#34D399"
+    ))
+    if req.isFinite:
+      finalEqs.add(CalculationEquation(
+        expression: "R_eq = V / I_T = {_fmtCompact(sourceVoltage)} / {_fmtCompact(totalCurrent)} = {_fmtCompact(req)} Ω",
+        colorHex: "#38BDF8"
+      ))
+    finalEqs.add(CalculationEquation(
+      expression: "P = V × I_T = {_fmtCompact(sourceVoltage)} × {_fmtCompact(totalCurrent)} = {_fmtCompact(totalPower)} W",
+      colorHex: "#FBBF24"
+    ))
+    lastNo = steps.length + 1
+    steps.add(CalculationStep(
+      index: lastNo,
+      titleEn: "STEP {lastNo} : EQUIVALENT RESISTANCE & POWER",
+      titleAr: "الخطوة {lastNo} : المقاومة المكافئة والقدرة الكلية",
+      equations: finalEqs
+    ))
+
+    return steps

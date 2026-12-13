@@ -1,0 +1,387 @@
+# راسم الإشارة الصفري النسخ (Zero-Copy Oscilloscope) ومنحنيات المسح البارامتري — 100% قدس
+use dart:math as math
+use dart:typed_data
+use package:flutter/material.dart
+use circuit_solver
+
+class _ScopeChannel:
+  id: String required
+  caption: String required
+  color: Color required
+  data: Float64List required
+
+_parseScopeColorHex(raw: String) -> Color:
+  clean = raw.trim().replaceFirst("#", "")
+  if clean.length == 6:
+    v = int.tryParse("FF{clean}", radix: 16)
+    if v != null:
+      return Color(v)
+  return Color(0xFF38BDF8)
+
+_fmtScopePeak(arr: Float64List) -> String:
+  var peak: double = 0.0
+  for i in 0..<arr.length:
+    a = arr[i].abs()
+    if a > peak:
+      peak = a
+  return peak.toStringAsFixed(2)
+
+class CircuitScopeWidget extends StatefulWidget:
+  transient: CircuitTransientResult? = null
+  sweep: CircuitSweepResult? = null
+  title: String = "Oscilloscope"
+  isArabic: bool = true
+  height: double = 220.0
+  probedIds: Set<String> = Set<String>()
+  onRunTransient: VoidCallback? = null
+
+  @override
+  createState() -> State<CircuitScopeWidget> = _CircuitScopeWidgetState()
+
+class _CircuitScopeWidgetState extends State<CircuitScopeWidget>:
+  var _showVoltage: bool = true
+  var _showSweep: bool = false
+
+  @override
+  didUpdateWidget(oldWidget: CircuitScopeWidget) -> void:
+    super.didUpdateWidget(oldWidget)
+    if widget.sweep != null and oldWidget.sweep != widget.sweep:
+      _showSweep = true
+    else if widget.sweep == null and _showSweep:
+      _showSweep = false
+
+  @override
+  build(context: BuildContext) -> Widget:
+    sw = widget.sweep
+    hasSweep = sw != null
+    showSweepNow = hasSweep and _showSweep
+    tr = widget.transient
+
+    var channels: List<_ScopeChannel> = []
+    if not showSweepNow and tr != null:
+      dataMap = if _showVoltage: tr.branchVoltages else: tr.branchCurrents
+      var orderedKeys: List<String> = []
+      for k in dataMap.keys:
+        if widget.probedIds.contains(k):
+          orderedKeys.add(k)
+      for k in dataMap.keys:
+        if not widget.probedIds.contains(k) and not k.startsWith("W"):
+          orderedKeys.add(k)
+      for id in orderedKeys.take(4):
+        arr = dataMap[id]
+        if arr == null or arr.isEmpty:
+          continue
+        channels.add(_ScopeChannel(
+          id: id,
+          caption: tr.channelLabels[id] ?? id,
+          color: _parseScopeColorHex(tr.channelColors[id] ?? "#38BDF8"),
+          data: arr
+        ))
+
+    var headerItems: List<Widget> = [
+      Icon(Icons.show_chart, size: 16.0, color: Color(0xFF38BDF8)),
+      SizedBox(width: 6.0),
+      Expanded(
+        child: Text(
+          if showSweepNow and sw != null: (if widget.isArabic: "منحنى المسح البارامتري ({sw.componentId})" else: "Parameter Sweep ({sw.componentId})") else: widget.title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700
+          )
+        )
+      )
+    ]
+
+    if hasSweep:
+      headerItems.add(_ScopePill(
+        caption: if widget.isArabic: "مسح" else: "Sweep",
+        active: showSweepNow,
+        onTap: () -> setState(() -> :
+          _showSweep = true
+        )
+      ))
+      headerItems.add(SizedBox(width: 4.0))
+
+    headerItems.add(_ScopePill(
+      caption: "V(t)",
+      active: not showSweepNow and _showVoltage,
+      onTap: () -> setState(() -> :
+        _showSweep = false
+        _showVoltage = true
+      )
+    ))
+    headerItems.add(SizedBox(width: 4.0))
+    headerItems.add(_ScopePill(
+      caption: "I(t)",
+      active: not showSweepNow and not _showVoltage,
+      onTap: () -> setState(() -> :
+        _showSweep = false
+        _showVoltage = false
+      )
+    ))
+
+    if widget.onRunTransient != null:
+      headerItems.add(SizedBox(width: 6.0))
+      headerItems.add(InkWell(
+        onTap: widget.onRunTransient,
+        borderRadius: BorderRadius.circular(6.0),
+        child: Container(
+          padding: EdgeInsets.symmetric(horizontal: 7.0, vertical: 3.0),
+          decoration: BoxDecoration(
+            color: Color(0xFF1E293B),
+            borderRadius: BorderRadius.circular(6.0)
+          ),
+          child: Icon(Icons.refresh, size: 14.0, color: Color(0xFF38BDF8))
+        )
+      ))
+
+    var plotWidget: Widget = Center(
+      child: Text(
+        if widget.isArabic: "لا توجد موجات بعد — شغّل المحاكاة الزمنية" else: "No waveform data yet — run transient simulation",
+        style: TextStyle(color: Color(0xFF64748B), fontSize: 12.0)
+      )
+    )
+    if showSweepNow and sw != null:
+      plotWidget = CustomPaint(painter: _SweepPainter(sweep: sw))
+    else if channels.isNotEmpty and tr != null:
+      plotWidget = CustomPaint(
+        painter: _WaveformPainter(
+          channels: channels,
+          durationSec: tr.duration,
+          unit: if _showVoltage: "V" else: "A"
+        )
+      )
+
+    var colChildren: List<Widget> = [
+      Row(children: headerItems),
+      SizedBox(height: 8.0),
+      SizedBox(height: widget.height, child: plotWidget),
+      SizedBox(height: 8.0)
+    ]
+
+    if showSweepNow and sw != null:
+      pFirst = sw.parameterValues.first.toStringAsFixed(1)
+      pLast = sw.parameterValues.last.toStringAsFixed(1)
+      colChildren.add(Wrap(
+        spacing: 12.0,
+        runSpacing: 4.0,
+        children: [
+          _LegendDot(
+            color: Color(0xFF34D399),
+            caption: "I({sw.probeId}) [A]  ({pFirst}..{pLast}{sw.unit})"
+          ),
+          _LegendDot(
+            color: Color(0xFFFBBF24),
+            caption: "P_total [W]"
+          )
+        ]
+      ))
+    else if channels.isNotEmpty:
+      var dots: List<Widget> = []
+      unitTxt = if _showVoltage: "V" else: "A"
+      for ch in channels:
+        dots.add(_LegendDot(
+          color: ch.color,
+          caption: "{ch.caption}: {_fmtScopePeak(ch.data)} {unitTxt}"
+        ))
+      colChildren.add(Wrap(spacing: 10.0, runSpacing: 4.0, children: dots))
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Color(0xFF0C131B),
+        borderRadius: BorderRadius.circular(14.0),
+        border: Border.all(color: Color(0xFF1F2E3E))
+      ),
+      padding: EdgeInsets.all(12.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: colChildren
+      )
+    )
+
+class _ScopePill extends StatelessWidget:
+  caption: String required
+  active: bool required
+  onTap: VoidCallback required
+
+  @override
+  build(context: BuildContext) -> Widget:
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6.0),
+      child: Container(
+        padding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 3.0),
+        decoration: BoxDecoration(
+          color: if active: Color(0xFF0EA5E9) else: Color(0xFF1E293B),
+          borderRadius: BorderRadius.circular(6.0)
+        ),
+        child: Text(
+          caption,
+          style: TextStyle(
+            color: if active: Colors.white else: Color(0xFF94A3B8),
+            fontSize: 10.5,
+            fontWeight: FontWeight.w700,
+            fontFamily: "JetBrainsMono"
+          )
+        )
+      )
+    )
+
+class _LegendDot extends StatelessWidget:
+  color: Color required
+  caption: String required
+
+  @override
+  build(context: BuildContext) -> Widget:
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 8.0,
+          height: 8.0,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle)
+        ),
+        SizedBox(width: 5.0),
+        Text(
+          caption,
+          style: TextStyle(
+            color: Color(0xFFCBD5E1),
+            fontSize: 10.5,
+            fontFamily: "JetBrainsMono"
+          )
+        )
+      ]
+    )
+
+class _WaveformPainter extends CustomPainter:
+  channels: List<_ScopeChannel> required
+  durationSec: double required
+  unit: String required
+
+  @override
+  paint(canvas: Canvas, size: Size) -> void:
+    _drawGraticule(canvas, size)
+    var minY: double = 0.0
+    var maxY: double = 0.0
+    for ch in channels:
+      arr = ch.data
+      for i in 0..<arr.length:
+        if arr[i] < minY:
+          minY = arr[i]
+        if arr[i] > maxY:
+          maxY = arr[i]
+    absMax = math.max<double>(maxY.abs(), minY.abs())
+    span = if absMax < 1e-4: 1.0 else: absMax * 1.15
+    yTop = span
+    yBot = if minY < -1e-4: -span else: -span * 0.12
+
+    mapY = (v: double) -> size.height - ((v - yBot) / (yTop - yBot)).clamp(0.0, 1.0).toDouble() * size.height
+
+    y0 = mapY(0.0)
+    zeroPaint = Paint()
+    zeroPaint.color = Color(0xFF334155)
+    zeroPaint.strokeWidth = 1.2
+    canvas.drawLine(Offset(0.0, y0), Offset(size.width, y0), zeroPaint)
+
+    for ch in channels:
+      arr = ch.data
+      if arr.length < 2:
+        continue
+      path = Path()
+      for i in 0..<arr.length:
+        x = (i / (arr.length - 1)) * size.width
+        y = mapY(arr[i])
+        if i == 0:
+          path.moveTo(x, y)
+        else:
+          path.lineTo(x, y)
+      glowPaint = Paint()
+      glowPaint.color = ch.color.withValues(alpha: 0.28)
+      glowPaint.style = PaintingStyle.stroke
+      glowPaint.strokeWidth = 5.0
+      glowPaint.maskFilter = MaskFilter.blur(BlurStyle.normal, 3.0)
+      canvas.drawPath(path, glowPaint)
+
+      linePaint = Paint()
+      linePaint.color = ch.color
+      linePaint.style = PaintingStyle.stroke
+      linePaint.strokeWidth = 2.0
+      canvas.drawPath(path, linePaint)
+
+    _drawAxisTag(canvas, "+{yTop.toStringAsFixed(1)}{unit}", Offset(4.0, 3.0))
+    _drawAxisTag(canvas, "{(durationSec * 1000.0).round()}ms", Offset(size.width - 44.0, size.height - 15.0))
+
+  @override
+  shouldRepaint(oldDelegate: CustomPainter) -> bool = true
+
+class _SweepPainter extends CustomPainter:
+  sweep: CircuitSweepResult required
+
+  @override
+  paint(canvas: Canvas, size: Size) -> void:
+    _drawGraticule(canvas, size)
+    n = sweep.parameterValues.length
+    if n < 2:
+      return
+
+    plotCurve = (ys: Float64List, color: Color) -> :
+      var maxY: double = 0.0
+      for i in 0..<ys.length:
+        if ys[i] > maxY:
+          maxY = ys[i]
+      top = if maxY < 1e-4: 1.0 else: maxY * 1.15
+      path = Path()
+      dotPaint = Paint()
+      dotPaint.color = color
+      for i in 0..<n:
+        x = (i / (n - 1)) * size.width
+        y = size.height - (ys[i] / top).clamp(0.0, 1.0).toDouble() * size.height
+        if i == 0:
+          path.moveTo(x, y)
+        else:
+          path.lineTo(x, y)
+        canvas.drawCircle(Offset(x, y), 2.5, dotPaint)
+      strokePaint = Paint()
+      strokePaint.color = color
+      strokePaint.style = PaintingStyle.stroke
+      strokePaint.strokeWidth = 2.2
+      canvas.drawPath(path, strokePaint)
+
+    plotCurve(sweep.probeCurrents, Color(0xFF34D399))
+    plotCurve(sweep.totalPowers, Color(0xFFFBBF24))
+
+    _drawAxisTag(canvas, "{sweep.parameterValues.first.toStringAsFixed(1)}{sweep.unit}", Offset(4.0, size.height - 15.0))
+    _drawAxisTag(canvas, "{sweep.parameterValues.last.toStringAsFixed(1)}{sweep.unit}", Offset(size.width - 42.0, size.height - 15.0))
+
+  @override
+  shouldRepaint(oldDelegate: CustomPainter) -> bool = true
+
+_drawGraticule(canvas: Canvas, size: Size) -> void:
+  paint = Paint()
+  paint.color = Color(0xFF182430)
+  paint.strokeWidth = 0.9
+  for i in 1..<6:
+    x = size.width * i / 6.0
+    canvas.drawLine(Offset(x, 0.0), Offset(x, size.height), paint)
+  for i in 1..<4:
+    y = size.height * i / 4.0
+    canvas.drawLine(Offset(0.0, y), Offset(size.width, y), paint)
+
+_drawAxisTag(canvas: Canvas, text: String, pos: Offset) -> void:
+  tp = TextPainter(
+    text: TextSpan(
+      text: text,
+      style: TextStyle(
+        color: Color(0xFF94A3B8),
+        fontSize: 9.5,
+        fontFamily: "JetBrainsMono"
+      )
+    ),
+    textDirection: TextDirection.ltr
+  )
+  tp.layout()
+  tp.paint(canvas, pos)

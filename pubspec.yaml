@@ -1,0 +1,40 @@
+name: quds_circuit_lab
+description: Quds Circuit Lab — Standalone interactive electrical circuit simulator & SPICE/MNA workbench built 100% in Quds (AOT compiled) with an embedded Quds interpreter (QudsKernel + QudsFlutterKernel), drag-and-drop schematic editing, live animated electron flow, zero-copy oscilloscope, and bidirectional Quds code sync.
+publish_to: none
+version: 1.1.0+2
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  quds:
+    git:
+      url: https://github.com/MohammedAsaadAsaad/quds_lang.git
+      ref: 778cb2d057475e86af018815dcb9b11a79e2bc4c
+  quds_codepush_flutter:
+    git:
+      url: https://github.com/MohammedAsaadAsaad/quds_lang.git
+      ref: 778cb2d057475e86af018815dcb9b11a79e2bc4c
+      path: packages/quds_codepush_flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icons/app_icon.png
+  fonts:
+    - family: Cairo
+      fonts:
+        - asset: assets/fonts/Cairo.ttf
+    - family: JetBrainsMono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/JetBrainsMono-Medium.ttf
+          weight: 500

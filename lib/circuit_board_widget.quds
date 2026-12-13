@@ -1,0 +1,1130 @@
+# اللوحة التفاعلية للدارات الكهربائية بسرعة 60 إطار/ثانية (سحب وإفلات، رسم أسلاك، تمديد الأطراف، وتدفق الإلكترونات المضيئة) — 100% قدس
+use dart:math as math
+use package:flutter/material.dart
+use circuit_kernel
+use circuit_model
+use circuit_solver
+
+enum CircuitBoardTool:
+  select
+  wire
+  place
+
+enum _DragKind:
+  none
+  panBoard
+  drawNew
+  moveBody
+  moveP1
+  moveP2
+
+enum _HitPart:
+  body
+  p1
+  p2
+
+class _HitResult:
+  id: String required
+  part: _HitPart required
+
+_distanceToSegment(p: Offset, a: Offset, b: Offset) -> double:
+  ab = b - a
+  lenSq = ab.dx * ab.dx + ab.dy * ab.dy
+  if lenSq < 1e-6:
+    return (p - a).distance
+  t = (((p.dx - a.dx) * ab.dx + (p.dy - a.dy) * ab.dy) / lenSq).clamp(0.0, 1.0).toDouble()
+  proj = Offset(a.dx + t * ab.dx, a.dy + t * ab.dy)
+  return (p - proj).distance
+
+_parseBoardColorHex(raw: String) -> Color:
+  clean = raw.trim().replaceFirst("#", "")
+  if clean.length == 6:
+    v = int.tryParse("FF{clean}", radix: 16)
+    if v != null:
+      return Color(v)
+  return Color(0xFF38BDF8)
+
+_fmtBoardAmp(v: double) -> String:
+  if v >= 100.0:
+    return "{v.toStringAsFixed(0)}A"
+  if v >= 1.0:
+    s = v.toStringAsFixed(2).replaceFirst(RegExp(r"\.?0+$"), "")
+    return "{s}A"
+  if v >= 0.01:
+    return "{(v * 1000.0).toStringAsFixed(0)}mA"
+  return "{(v * 1000.0).toStringAsFixed(1)}mA"
+
+_fmtBoardVolt(v: double) -> String:
+  if (v - v.roundToDouble()).abs() < 0.05:
+    return "{v.round()}V"
+  return "{v.toStringAsFixed(1)}V"
+
+_directionArrow(v: Offset) -> String:
+  angle = math.atan2(v.dy, v.dx)
+  deg = angle * 180.0 / math.pi
+  if deg >= -22.5 and deg < 22.5:
+    return "→"
+  if deg >= 22.5 and deg < 67.5:
+    return "↘"
+  if deg >= 67.5 and deg < 112.5:
+    return "↓"
+  if deg >= 112.5 and deg < 157.5:
+    return "↙"
+  if deg >= -67.5 and deg < -22.5:
+    return "↗"
+  if deg >= -112.5 and deg < -67.5:
+    return "↑"
+  if deg >= -157.5 and deg < -112.5:
+    return "↖"
+  return "←"
+
+class InteractiveCircuitBoard extends StatefulWidget:
+  host: QudsCircuitKernelHost required
+  isArabic: bool = true
+  activeTool: CircuitBoardTool = CircuitBoardTool.select
+  placeType: CircuitComponentType? = null
+  onToolReset: VoidCallback? = null
+  onComponentTapped: ValueChanged<String>? = null
+  interactive: bool = true
+  height: double? = null
+
+  @override
+  createState() -> State<InteractiveCircuitBoard> = _InteractiveCircuitBoardState()
+
+class _InteractiveCircuitBoardState extends State<InteractiveCircuitBoard> with SingleTickerProviderStateMixin:
+  var _anim: AnimationController? = null
+  var _gridSize: double = 28.0
+  var _panOffset: Offset = Offset(24.0, 24.0)
+  var _hasAutoCentered: bool = false
+  var _lastCenteredPreset: String? = null
+
+  var _dragKind: _DragKind = _DragKind.none
+  var _dragCompId: String? = null
+  var _dragStartGrid: GridPoint? = null
+  var _dragCurrentGrid: GridPoint? = null
+  var _panStartFocal: Offset? = null
+  var _panStartOffset: Offset? = null
+  var _dragUndoPushed: bool = false
+
+  @override
+  initState() -> void:
+    super.initState()
+    ac = AnimationController(vsync: this, duration: Duration(seconds: 2))
+    ac.repeat()
+    _anim = ac
+    widget.host.addListener(_onHostChanged)
+
+  @override
+  didUpdateWidget(oldWidget: InteractiveCircuitBoard) -> void:
+    super.didUpdateWidget(oldWidget)
+    if oldWidget.host != widget.host:
+      oldWidget.host.removeListener(_onHostChanged)
+      widget.host.addListener(_onHostChanged)
+    _syncAnimation()
+
+  _onHostChanged() -> void:
+    _syncAnimation()
+    if _lastCenteredPreset != widget.host.activePresetId:
+      _hasAutoCentered = false
+      _lastCenteredPreset = widget.host.activePresetId
+    if mounted:
+      setState(() -> null)
+
+  _syncAnimation() -> void:
+    ac = _anim
+    if ac == null:
+      return
+    if widget.host.simulationRunning:
+      if not ac.isAnimating:
+        ac.repeat()
+    else:
+      if ac.isAnimating:
+        ac.stop()
+
+  @override
+  dispose() -> void:
+    widget.host.removeListener(_onHostChanged)
+    ac = _anim
+    if ac != null:
+      ac.dispose()
+    super.dispose()
+
+  _autoFit(size: Size) -> void:
+    if size.width <= 40.0 or size.height <= 40.0:
+      return
+    comps = widget.host.document.components
+    if comps.isEmpty:
+      _gridSize = 28.0
+      _panOffset = Offset(size.width * 0.12, size.height * 0.14)
+      _hasAutoCentered = true
+      return
+    var minX: int = comps.first.p1.x
+    var maxX: int = comps.first.p1.x
+    var minY: int = comps.first.p1.y
+    var maxY: int = comps.first.p1.y
+    for c in comps:
+      for p in [c.p1, c.p2]:
+        if p.x < minX:
+          minX = p.x
+        if p.x > maxX:
+          maxX = p.x
+        if p.y < minY:
+          minY = p.y
+        if p.y > maxY:
+          maxY = p.y
+    spanX = math.max<int>(4, maxX - minX + 3).toDouble()
+    spanY = math.max<int>(4, maxY - minY + 3).toDouble()
+    fitGrid = math.min<double>(size.width / spanX, size.height / spanY)
+    _gridSize = fitGrid.clamp(20.0, 44.0).toDouble()
+
+    cx = (minX + maxX) / 2.0 * _gridSize
+    cy = (minY + maxY) / 2.0 * _gridSize
+    _panOffset = Offset(size.width / 2.0 - cx, size.height / 2.0 - cy)
+    _hasAutoCentered = true
+
+  _gridToScreen(p: GridPoint) -> Offset = Offset(p.x * _gridSize + _panOffset.dx, p.y * _gridSize + _panOffset.dy)
+
+  _screenToGrid(local: Offset) -> GridPoint = GridPoint(
+    ((local.dx - _panOffset.dx) / _gridSize).round(),
+    ((local.dy - _panOffset.dy) / _gridSize).round()
+  )
+
+  _hitTest(local: Offset) -> _HitResult?:
+    selectedId = widget.host.selectedComponentId
+    if selectedId != null:
+      sel = widget.host.document.byId(selectedId)
+      if sel != null:
+        if (local - _gridToScreen(sel.p1)).distance <= 18.0:
+          return _HitResult(id: sel.id, part: _HitPart.p1)
+        if not compIsOneTerminal(sel.kind) and (local - _gridToScreen(sel.p2)).distance <= 18.0:
+          return _HitResult(id: sel.id, part: _HitPart.p2)
+
+    comps = widget.host.document.components
+    for passWires in [false, true]:
+      var i: int = comps.length - 1
+      while i >= 0:
+        c = comps[i]
+        i -= 1
+        if (c.kind == CircuitComponentType.wire) != passWires:
+          continue
+        a = _gridToScreen(c.p1)
+        b = _gridToScreen(c.p2)
+        if compIsOneTerminal(c.kind):
+          if (local - a).distance <= 20.0:
+            return _HitResult(id: c.id, part: _HitPart.body)
+          continue
+        dist = _distanceToSegment(local, a, b)
+        thresh = if passWires: 13.0 else: 20.0
+        if dist <= thresh:
+          return _HitResult(id: c.id, part: _HitPart.body)
+    return null
+
+  _handleTapUp(details: TapUpDetails) -> void:
+    if not widget.interactive:
+      return
+    local = details.localPosition
+
+    ptKind = widget.placeType
+    if widget.activeTool == CircuitBoardTool.place and ptKind != null:
+      pt = _screenToGrid(local)
+      p2 = if compIsOneTerminal(ptKind): pt else: GridPoint(pt.x + 3, pt.y)
+      widget.host.addComponentVisual(ptKind, pt, p2)
+      cb = widget.onToolReset
+      if cb != null:
+        cb()
+      return
+
+    hit = _hitTest(local)
+    if hit == null:
+      widget.host.selectComponent(null)
+      return
+    comp = widget.host.document.byId(hit.id)
+    if comp != null and comp.kind == CircuitComponentType.switchComp and widget.host.selectedComponentId == comp.id:
+      widget.host.toggleSwitchVisual(comp.id)
+    else if comp != null and comp.kind == CircuitComponentType.switchComp:
+      widget.host.selectComponent(comp.id)
+      widget.host.toggleSwitchVisual(comp.id)
+    else:
+      widget.host.selectComponent(hit.id)
+    tapCb = widget.onComponentTapped
+    if tapCb != null:
+      tapCb(hit.id)
+
+  _handlePanStart(details: DragStartDetails) -> void:
+    if not widget.interactive:
+      return
+    local = details.localPosition
+    gridPt = _screenToGrid(local)
+    _dragUndoPushed = false
+
+    if widget.activeTool == CircuitBoardTool.wire or (widget.activeTool == CircuitBoardTool.place and widget.placeType != null):
+      _dragKind = _DragKind.drawNew
+      _dragStartGrid = gridPt
+      _dragCurrentGrid = gridPt
+      setState(() -> null)
+      return
+
+    hit = _hitTest(local)
+    if hit != null:
+      widget.host.selectComponent(hit.id)
+      _dragCompId = hit.id
+      _dragStartGrid = gridPt
+      _dragCurrentGrid = gridPt
+      if hit.part == _HitPart.p1:
+        _dragKind = _DragKind.moveP1
+      else if hit.part == _HitPart.p2:
+        _dragKind = _DragKind.moveP2
+      else:
+        _dragKind = _DragKind.moveBody
+      setState(() -> null)
+      return
+
+    _dragKind = _DragKind.panBoard
+    _panStartFocal = local
+    _panStartOffset = _panOffset
+
+  _handlePanUpdate(details: DragUpdateDetails) -> void:
+    if not widget.interactive:
+      return
+    local = details.localPosition
+    gridPt = _screenToGrid(local)
+
+    if _dragKind == _DragKind.panBoard:
+      focal = _panStartFocal
+      baseOff = _panStartOffset
+      if focal != null and baseOff != null:
+        setState(() -> :
+          _panOffset = baseOff + (local - focal)
+        )
+    else if _dragKind == _DragKind.drawNew:
+      if _dragCurrentGrid != gridPt:
+        setState(() -> :
+          _dragCurrentGrid = gridPt
+        )
+    else if _dragKind == _DragKind.moveP1:
+      cid = _dragCompId
+      if cid != null and _dragCurrentGrid != gridPt:
+        widget.host.moveTerminalVisual(cid, isFirstTerminal: true, target: gridPt, pushUndo: not _dragUndoPushed)
+        _dragUndoPushed = true
+        _dragCurrentGrid = gridPt
+    else if _dragKind == _DragKind.moveP2:
+      cid = _dragCompId
+      if cid != null and _dragCurrentGrid != gridPt:
+        widget.host.moveTerminalVisual(cid, isFirstTerminal: false, target: gridPt, pushUndo: not _dragUndoPushed)
+        _dragUndoPushed = true
+        _dragCurrentGrid = gridPt
+    else if _dragKind == _DragKind.moveBody:
+      cid = _dragCompId
+      curG = _dragCurrentGrid
+      if cid != null and curG != null:
+        dx = gridPt.x - curG.x
+        dy = gridPt.y - curG.y
+        if dx != 0 or dy != 0:
+          widget.host.moveComponentVisual(cid, dx, dy, pushUndo: not _dragUndoPushed)
+          _dragUndoPushed = true
+          _dragCurrentGrid = gridPt
+
+  _handlePanEnd(details: DragEndDetails) -> void:
+    startG = _dragStartGrid
+    curG = _dragCurrentGrid
+    if _dragKind == _DragKind.drawNew and startG != null and curG != null:
+      k = if widget.activeTool == CircuitBoardTool.wire: CircuitComponentType.wire else: (widget.placeType ?? CircuitComponentType.resistor)
+      p2 = if compIsOneTerminal(k): startG else: (if curG == startG: GridPoint(startG.x + 3, startG.y) else: curG)
+      widget.host.addComponentVisual(k, startG, p2)
+      if widget.activeTool == CircuitBoardTool.place:
+        cb = widget.onToolReset
+        if cb != null:
+          cb()
+    setState(() -> :
+      _dragKind = _DragKind.none
+      _dragCompId = null
+      _dragStartGrid = null
+      _dragCurrentGrid = null
+    )
+
+  @override
+  build(context: BuildContext) -> Widget:
+    ac = _anim!
+    content = LayoutBuilder(
+      builder: (ctx: BuildContext, constraints: BoxConstraints) -> :
+        size = Size(constraints.maxWidth, constraints.maxHeight)
+        if not _hasAutoCentered:
+          _autoFit(size)
+
+        return DragTarget<CircuitComponentType>(
+          onAcceptWithDetails: (details: DragTargetDetails<CircuitComponentType>) -> :
+            if not widget.interactive:
+              return
+            ro = ctx.findRenderObject()
+            if ro is RenderBox:
+              local = ro.globalToLocal(details.offset)
+              p1 = _screenToGrid(local)
+              k = details.data
+              p2 = if compIsOneTerminal(k): p1 else: GridPoint(p1.x + 3, p1.y)
+              widget.host.addComponentVisual(k, p1, p2)
+              cb = widget.onToolReset
+              if cb != null:
+                cb()
+          ,
+          builder: (bctx: BuildContext, candidateData: List<CircuitComponentType?>, rejectedData: List<dynamic>) -> :
+            isHoveringDrop = candidateData.isNotEmpty
+            ghostKind = if _dragKind == _DragKind.drawNew: (if widget.activeTool == CircuitBoardTool.wire: CircuitComponentType.wire else: widget.placeType) else: null
+
+            var stackChildren: List<Widget> = [
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: _handleTapUp,
+                  onPanStart: _handlePanStart,
+                  onPanUpdate: _handlePanUpdate,
+                  onPanEnd: _handlePanEnd,
+                  child: AnimatedBuilder(
+                    animation: ac,
+                    builder: (actx: BuildContext, ch: Widget?) -> CustomPaint(
+                      painter: _CircuitBoardPainter(
+                        doc: widget.host.document,
+                        dc: widget.host.dcResult,
+                        selectedId: widget.host.selectedComponentId,
+                        gridSize: _gridSize,
+                        panOffset: _panOffset,
+                        phase: ac.value,
+                        electronFlow: widget.host.electronFlow,
+                        showCurrents: widget.host.showCurrents,
+                        showVoltages: widget.host.showVoltages,
+                        ghostKind: ghostKind,
+                        ghostStart: _dragStartGrid,
+                        ghostEnd: _dragCurrentGrid
+                      )
+                    )
+                  )
+                )
+              )
+            ]
+
+            if widget.host.document.title.isNotEmpty:
+              var titleCols: List<Widget> = [
+                Text(
+                  widget.host.document.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.6
+                  )
+                )
+              ]
+              if widget.host.document.subtitle.isNotEmpty:
+                titleCols.add(Text(
+                  widget.host.document.subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11.0)
+                ))
+              stackChildren.add(Positioned(
+                top: 10.0,
+                left: 12.0,
+                right: 92.0,
+                child: IgnorePointer(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: titleCols
+                  )
+                )
+              ))
+
+            legendTxt = if widget.host.electronFlow: (if widget.isArabic: "النقاط المضيئة = تدفق الإلكترونات (− ← +)" else: "Glowing dots = electron flow (− → +)") else: (if widget.isArabic: "النقاط المضيئة = التيار الاصطلاحي (+ ← −)" else: "Glowing dots = conventional current (+ → −)")
+            stackChildren.add(Positioned(
+              bottom: 8.0,
+              left: 12.0,
+              child: IgnorePointer(
+                child: Container(
+                  padding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 3.0),
+                  decoration: BoxDecoration(
+                    color: Color(0xCC0F172A),
+                    borderRadius: BorderRadius.circular(20.0),
+                    border: Border.all(color: Color(0xFF1E293B))
+                  ),
+                  child: Text(
+                    legendTxt,
+                    style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5)
+                  )
+                )
+              )
+            ))
+
+            if widget.interactive:
+              stackChildren.add(Positioned(
+                top: 8.0,
+                right: 8.0,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _MiniCanvasBtn(
+                      icon: Icons.remove,
+                      tooltip: "Zoom Out",
+                      onTap: () -> setState(() -> :
+                        _gridSize = (_gridSize - 4.0).clamp(16.0, 56.0).toDouble()
+                      )
+                    ),
+                    SizedBox(width: 4.0),
+                    _MiniCanvasBtn(
+                      icon: Icons.add,
+                      tooltip: "Zoom In",
+                      onTap: () -> setState(() -> :
+                        _gridSize = (_gridSize + 4.0).clamp(16.0, 56.0).toDouble()
+                      )
+                    ),
+                    SizedBox(width: 4.0),
+                    _MiniCanvasBtn(
+                      icon: Icons.center_focus_strong,
+                      tooltip: if widget.isArabic: "توسيط الدارة" else: "Fit View",
+                      onTap: () -> setState(() -> :
+                        _autoFit(size)
+                      )
+                    )
+                  ]
+                )
+              ))
+
+            if widget.host.dcResult.warnings.isNotEmpty:
+              stackChildren.add(Positioned(
+                bottom: 8.0,
+                right: 8.0,
+                child: Container(
+                  padding: EdgeInsets.symmetric(horizontal: 10.0, vertical: 4.0),
+                  decoration: BoxDecoration(
+                    color: Color(0xDD7F1D1D),
+                    borderRadius: BorderRadius.circular(8.0),
+                    border: Border.all(color: Color(0xFFEF4444))
+                  ),
+                  child: Text(
+                    widget.host.dcResult.warnings.first,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 11.0,
+                      fontWeight: FontWeight.w600
+                    )
+                  )
+                )
+              ))
+
+            return Container(
+              decoration: BoxDecoration(
+                color: Color(0xFF101820),
+                borderRadius: BorderRadius.circular(14.0),
+                border: Border.all(
+                  color: if isHoveringDrop: Color(0xFF38BDF8) else: Color(0xFF22303E),
+                  width: if isHoveringDrop: 2.0 else: 1.0
+                )
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Stack(children: stackChildren)
+            )
+        )
+    )
+
+    h = widget.height
+    if h != null:
+      return SizedBox(height: h, child: content)
+    return content
+
+class _MiniCanvasBtn extends StatelessWidget:
+  icon: IconData required
+  tooltip: String required
+  onTap: VoidCallback required
+
+  @override
+  build(context: BuildContext) -> Widget:
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8.0),
+        child: Container(
+          width: 28.0,
+          height: 28.0,
+          decoration: BoxDecoration(
+            color: Color(0xCC1E293B),
+            borderRadius: BorderRadius.circular(8.0),
+            border: Border.all(color: Color(0xFF334155))
+          ),
+          child: Icon(icon, size: 15.0, color: Color(0xFFE2E8F0))
+        )
+      )
+    )
+
+class _CircuitBoardPainter extends CustomPainter:
+  doc: CircuitDocument required
+  dc: CircuitDcResult required
+  selectedId: String? = null
+  gridSize: double required
+  panOffset: Offset required
+  phase: double required
+  electronFlow: bool required
+  showCurrents: bool required
+  showVoltages: bool required
+  ghostKind: CircuitComponentType? = null
+  ghostStart: GridPoint? = null
+  ghostEnd: GridPoint? = null
+
+  _pt(g: GridPoint) -> Offset = Offset(g.x * gridSize + panOffset.dx, g.y * gridSize + panOffset.dy)
+
+  @override
+  paint(canvas: Canvas, size: Size) -> void:
+    _drawGrid(canvas, size)
+
+    for c in doc.components:
+      if c.kind == CircuitComponentType.wire:
+        _drawComponent(canvas, c)
+    for c in doc.components:
+      if c.kind != CircuitComponentType.wire:
+        _drawComponent(canvas, c)
+
+    _drawJunctionsAndNodeLabels(canvas)
+
+    gs = ghostStart
+    ge = ghostEnd
+    if ghostKind != null and gs != null and ge != null:
+      a = _pt(gs)
+      b = _pt(ge)
+      gp = Paint()
+      gp.color = Color(0xAA38BDF8)
+      gp.strokeWidth = 2.4
+      gp.style = PaintingStyle.stroke
+      canvas.drawLine(a, b, gp)
+      dotP = Paint()
+      dotP.color = Color(0xFF38BDF8)
+      canvas.drawCircle(a, 5.0, dotP)
+      canvas.drawCircle(b, 5.0, dotP)
+
+  _drawGrid(canvas: Canvas, size: Size) -> void:
+    linePaint = Paint()
+    linePaint.color = Color(0xFF192430)
+    linePaint.strokeWidth = 0.8
+    var x: double = panOffset.dx % gridSize
+    while x < size.width:
+      canvas.drawLine(Offset(x, 0.0), Offset(x, size.height), linePaint)
+      x += gridSize
+    var y: double = panOffset.dy % gridSize
+    while y < size.height:
+      canvas.drawLine(Offset(0.0, y), Offset(size.width, y), linePaint)
+      y += gridSize
+
+  _drawComponent(canvas: Canvas, c: CircuitComponent) -> void:
+    a = _pt(c.p1)
+    b = _pt(c.p2)
+    sol = dc.branch(c.id)
+    current = if sol != null: sol.current else: 0.0
+    absI = current.abs()
+    isSelected = c.id == selectedId
+    baseColor = _parseBoardColorHex(c.colorHex)
+
+    if c.kind == CircuitComponentType.ground:
+      _drawGround(canvas, a, isSelected)
+      return
+
+    diff = b - a
+    len = diff.distance
+    if len < 1.0:
+      return
+    angle = math.atan2(diff.dy, diff.dx)
+
+    if isSelected:
+      selP = Paint()
+      selP.color = Color(0x3838BDF8)
+      selP.strokeWidth = 18.0
+      selP.strokeCap = StrokeCap.round
+      canvas.drawLine(a, b, selP)
+
+    canvas.save()
+    canvas.translate(a.dx, a.dy)
+    canvas.rotate(angle)
+
+    leadPaint = Paint()
+    leadPaint.color = if isSelected: Color(0xFF38BDF8) else: Color(0xFFCBD5E1)
+    leadPaint.strokeWidth = if c.kind == CircuitComponentType.wire: 2.4 else: 2.1
+    leadPaint.strokeCap = StrokeCap.round
+
+    if c.kind == CircuitComponentType.wire:
+      canvas.drawLine(Offset.zero, Offset(len, 0.0), leadPaint)
+    else if c.kind == CircuitComponentType.resistor:
+      _drawResistor(canvas, len, baseColor, leadPaint, absI)
+    else if c.kind == CircuitComponentType.dcSource:
+      _drawBattery(canvas, len, baseColor, leadPaint)
+    else if c.kind == CircuitComponentType.acSource:
+      _drawAcSource(canvas, len, baseColor, leadPaint)
+    else if c.kind == CircuitComponentType.currentSource:
+      _drawCurrentSource(canvas, len, baseColor, leadPaint)
+    else if c.kind == CircuitComponentType.capacitor:
+      _drawCapacitor(canvas, len, baseColor, leadPaint)
+    else if c.kind == CircuitComponentType.inductor:
+      _drawInductor(canvas, len, baseColor, leadPaint)
+    else if c.kind == CircuitComponentType.diode:
+      cond = if sol != null: sol.conducting else: false
+      _drawDiode(canvas, len, baseColor, leadPaint, cond, isLed: false, absI: absI)
+    else if c.kind == CircuitComponentType.led:
+      cond = if sol != null: sol.conducting else: false
+      _drawDiode(canvas, len, baseColor, leadPaint, cond, isLed: true, absI: absI)
+    else if c.kind == CircuitComponentType.switchComp:
+      _drawSwitch(canvas, len, baseColor, leadPaint, c.closed)
+    else if c.kind == CircuitComponentType.lamp:
+      watts = if sol != null: sol.power.abs() else: 0.0
+      _drawLamp(canvas, len, baseColor, leadPaint, watts)
+
+    canvas.restore()
+
+    if absI > 1e-4:
+      _drawCurrentOrbs(canvas, a, b, current, baseColor, isWire: c.kind == CircuitComponentType.wire)
+
+    _drawComponentAnnotations(canvas, c, a, b, current, baseColor)
+
+    if isSelected:
+      outerP = Paint()
+      outerP.color = Color(0xFF0EA5E9)
+      innerP = Paint()
+      innerP.color = Colors.white
+      for p in [a, b]:
+        canvas.drawCircle(p, 7.5, outerP)
+        canvas.drawCircle(p, 3.5, innerP)
+
+  _drawResistor(canvas: Canvas, len: double, color: Color, leadPaint: Paint, absI: double) -> void:
+    zigLen = math.min<double>(len * 0.56, 56.0)
+    start = (len - zigLen) / 2.0
+    end = start + zigLen
+
+    canvas.drawLine(Offset.zero, Offset(start, 0.0), leadPaint)
+    canvas.drawLine(Offset(end, 0.0), Offset(len, 0.0), leadPaint)
+
+    path = Path()
+    path.moveTo(start, 0.0)
+    peaks = 6
+    step = zigLen / (peaks * 2.0)
+    amp = 8.5
+    for i in 0..<peaks:
+      xMid = start + (2 * i + 0.5) * step
+      xNext = start + (2 * i + 1.5) * step
+      path.lineTo(xMid, -amp)
+      path.lineTo(xNext, amp)
+    path.lineTo(end, 0.0)
+
+    if absI > 0.05:
+      glowP = Paint()
+      glowP.color = color.withValues(alpha: 0.35)
+      glowP.style = PaintingStyle.stroke
+      glowP.strokeWidth = 6.5
+      glowP.strokeJoin = StrokeJoin.round
+      glowP.maskFilter = MaskFilter.blur(BlurStyle.normal, 4.0)
+      canvas.drawPath(path, glowP)
+
+    mainP = Paint()
+    mainP.color = color
+    mainP.style = PaintingStyle.stroke
+    mainP.strokeWidth = 2.4
+    mainP.strokeJoin = StrokeJoin.round
+    mainP.strokeCap = StrokeCap.round
+    canvas.drawPath(path, mainP)
+
+  _drawBattery(canvas: Canvas, len: double, color: Color, leadPaint: Paint) -> void:
+    mid = len / 2.0
+    gap = 16.0
+    canvas.drawLine(Offset.zero, Offset(mid - gap / 2.0, 0.0), leadPaint)
+    canvas.drawLine(Offset(mid + gap / 2.0, 0.0), Offset(len, 0.0), leadPaint)
+
+    posPaint = Paint()
+    posPaint.color = color
+    posPaint.strokeWidth = 2.8
+    posPaint.strokeCap = StrokeCap.round
+
+    negPaint = Paint()
+    negPaint.color = color.withValues(alpha: 0.85)
+    negPaint.strokeWidth = 4.2
+    negPaint.strokeCap = StrokeCap.round
+
+    canvas.drawLine(Offset(mid - gap / 2.0, -16.0), Offset(mid - gap / 2.0, 16.0), posPaint)
+    canvas.drawLine(Offset(mid - gap / 6.0, -8.0), Offset(mid - gap / 6.0, 8.0), negPaint)
+    canvas.drawLine(Offset(mid + gap / 6.0, -16.0), Offset(mid + gap / 6.0, 16.0), posPaint)
+    canvas.drawLine(Offset(mid + gap / 2.0, -8.0), Offset(mid + gap / 2.0, 8.0), negPaint)
+
+    _paintText(canvas, "+", Offset(mid - gap / 2.0 - 12.0, -16.0), color: color, size: 12.0, bold: true)
+    _paintText(canvas, "−", Offset(mid + gap / 2.0 + 6.0, -16.0), color: Color(0xFF94A3B8), size: 12.0, bold: true)
+
+  _drawAcSource(canvas: Canvas, len: double, color: Color, leadPaint: Paint) -> void:
+    mid = len / 2.0
+    r = 17.0
+    canvas.drawLine(Offset.zero, Offset(mid - r, 0.0), leadPaint)
+    canvas.drawLine(Offset(mid + r, 0.0), Offset(len, 0.0), leadPaint)
+    fillP = Paint()
+    fillP.color = Color(0xFF0F172A)
+    canvas.drawCircle(Offset(mid, 0.0), r, fillP)
+    ringP = Paint()
+    ringP.color = color
+    ringP.style = PaintingStyle.stroke
+    ringP.strokeWidth = 2.3
+    canvas.drawCircle(Offset(mid, 0.0), r, ringP)
+
+    wave = Path()
+    for i in 0..20:
+      t = i / 20.0
+      x = mid - 10.0 + t * 20.0
+      y = math.sin(t * 2.0 * math.pi + phase * 2.0 * math.pi) * 6.0
+      if i == 0:
+        wave.moveTo(x, y)
+      else:
+        wave.lineTo(x, y)
+    waveP = Paint()
+    waveP.color = color
+    waveP.style = PaintingStyle.stroke
+    waveP.strokeWidth = 2.0
+    canvas.drawPath(wave, waveP)
+
+  _drawCurrentSource(canvas: Canvas, len: double, color: Color, leadPaint: Paint) -> void:
+    mid = len / 2.0
+    r = 16.0
+    canvas.drawLine(Offset.zero, Offset(mid - r, 0.0), leadPaint)
+    canvas.drawLine(Offset(mid + r, 0.0), Offset(len, 0.0), leadPaint)
+    fillP = Paint()
+    fillP.color = Color(0xFF0F172A)
+    canvas.drawCircle(Offset(mid, 0.0), r, fillP)
+    ringP = Paint()
+    ringP.color = color
+    ringP.style = PaintingStyle.stroke
+    ringP.strokeWidth = 2.2
+    canvas.drawCircle(Offset(mid, 0.0), r, ringP)
+
+    arrow = Paint()
+    arrow.color = color
+    arrow.strokeWidth = 2.2
+    arrow.strokeCap = StrokeCap.round
+    canvas.drawLine(Offset(mid - 8.0, 0.0), Offset(mid + 8.0, 0.0), arrow)
+    canvas.drawLine(Offset(mid + 3.0, -5.0), Offset(mid + 8.0, 0.0), arrow)
+    canvas.drawLine(Offset(mid + 3.0, 5.0), Offset(mid + 8.0, 0.0), arrow)
+
+  _drawCapacitor(canvas: Canvas, len: double, color: Color, leadPaint: Paint) -> void:
+    mid = len / 2.0
+    gap = 8.0
+    canvas.drawLine(Offset.zero, Offset(mid - gap / 2.0, 0.0), leadPaint)
+    canvas.drawLine(Offset(mid + gap / 2.0, 0.0), Offset(len, 0.0), leadPaint)
+    plate = Paint()
+    plate.color = color
+    plate.strokeWidth = 3.0
+    plate.strokeCap = StrokeCap.round
+    canvas.drawLine(Offset(mid - gap / 2.0, -14.0), Offset(mid - gap / 2.0, 14.0), plate)
+    canvas.drawLine(Offset(mid + gap / 2.0, -14.0), Offset(mid + gap / 2.0, 14.0), plate)
+
+  _drawInductor(canvas: Canvas, len: double, color: Color, leadPaint: Paint) -> void:
+    coilLen = math.min<double>(len * 0.56, 52.0)
+    start = (len - coilLen) / 2.0
+    end = start + coilLen
+    canvas.drawLine(Offset.zero, Offset(start, 0.0), leadPaint)
+    canvas.drawLine(Offset(end, 0.0), Offset(len, 0.0), leadPaint)
+
+    loops = 4
+    r = coilLen / (loops * 2.0)
+    p = Paint()
+    p.color = color
+    p.style = PaintingStyle.stroke
+    p.strokeWidth = 2.4
+    for i in 0..<loops:
+      cx = start + r + i * 2.0 * r
+      canvas.drawArc(Rect.fromCircle(center: Offset(cx, 0.0), radius: r), math.pi, math.pi, false, p)
+
+  _drawDiode(
+    canvas: Canvas,
+    len: double,
+    color: Color,
+    leadPaint: Paint,
+    conducting: bool,
+    isLed: bool required,
+    absI: double required
+  ) -> void:
+    mid = len / 2.0
+    half = 10.0
+    canvas.drawLine(Offset.zero, Offset(mid - half, 0.0), leadPaint)
+    canvas.drawLine(Offset(mid + half, 0.0), Offset(len, 0.0), leadPaint)
+
+    if isLed and conducting and absI > 0.002:
+      glowFactor = (absI * 25.0).clamp(0.25, 1.0).toDouble()
+      glowP = Paint()
+      glowP.color = color.withValues(alpha: 0.35 * glowFactor)
+      glowP.maskFilter = MaskFilter.blur(BlurStyle.normal, 10.0)
+      canvas.drawCircle(Offset(mid, 0.0), 14.0 + glowFactor * 14.0, glowP)
+
+    tri = Path()
+    tri.moveTo(mid - half, -10.0)
+    tri.lineTo(mid - half, 10.0)
+    tri.lineTo(mid + half, 0.0)
+    tri.close()
+
+    fillP = Paint()
+    fillP.color = if conducting: color.withValues(alpha: 0.85) else: color.withValues(alpha: 0.25)
+    canvas.drawPath(tri, fillP)
+
+    strokeP = Paint()
+    strokeP.color = color
+    strokeP.style = PaintingStyle.stroke
+    strokeP.strokeWidth = 2.0
+    canvas.drawPath(tri, strokeP)
+
+    barP = Paint()
+    barP.color = color
+    barP.strokeWidth = 2.8
+    barP.strokeCap = StrokeCap.round
+    canvas.drawLine(Offset(mid + half, -11.0), Offset(mid + half, 11.0), barP)
+
+    if isLed:
+      ray = Paint()
+      ray.color = if conducting: color else: Color(0xFF64748B)
+      ray.strokeWidth = 1.6
+      ray.strokeCap = StrokeCap.round
+      canvas.drawLine(Offset(mid - 2.0, -13.0), Offset(mid + 5.0, -21.0), ray)
+      canvas.drawLine(Offset(mid + 5.0, -12.0), Offset(mid + 12.0, -20.0), ray)
+
+  _drawSwitch(canvas: Canvas, len: double, color: Color, leadPaint: Paint, closed: bool) -> void:
+    mid = len / 2.0
+    half = 15.0
+    canvas.drawLine(Offset.zero, Offset(mid - half, 0.0), leadPaint)
+    canvas.drawLine(Offset(mid + half, 0.0), Offset(len, 0.0), leadPaint)
+
+    bladeEnd = if closed: Offset(mid + half, 0.0) else: Offset(mid + half - 2.0, -14.0)
+    bladeP = Paint()
+    bladeP.color = if closed: Color(0xFF4ADE80) else: color
+    bladeP.strokeWidth = 3.0
+    bladeP.strokeCap = StrokeCap.round
+    canvas.drawLine(Offset(mid - half, 0.0), bladeEnd, bladeP)
+
+    dotP = Paint()
+    dotP.color = color
+    canvas.drawCircle(Offset(mid - half, 0.0), 3.6, dotP)
+    canvas.drawCircle(Offset(mid + half, 0.0), 3.6, dotP)
+
+  _drawLamp(canvas: Canvas, len: double, color: Color, leadPaint: Paint, watts: double) -> void:
+    mid = len / 2.0
+    r = 15.0
+    canvas.drawLine(Offset.zero, Offset(mid - r, 0.0), leadPaint)
+    canvas.drawLine(Offset(mid + r, 0.0), Offset(len, 0.0), leadPaint)
+
+    if watts > 0.05:
+      glow = (watts / 6.0).clamp(0.25, 1.0).toDouble()
+      glowP = Paint()
+      glowP.color = color.withValues(alpha: 0.45 * glow)
+      glowP.maskFilter = MaskFilter.blur(BlurStyle.normal, 12.0)
+      canvas.drawCircle(Offset(mid, 0.0), 14.0 + glow * 16.0, glowP)
+
+    bgP = Paint()
+    bgP.color = Color(0xFF1E293B)
+    canvas.drawCircle(Offset(mid, 0.0), r, bgP)
+
+    ringP = Paint()
+    ringP.color = color
+    ringP.style = PaintingStyle.stroke
+    ringP.strokeWidth = 2.2
+    canvas.drawCircle(Offset(mid, 0.0), r, ringP)
+
+    xPaint = Paint()
+    xPaint.color = color
+    xPaint.strokeWidth = 1.9
+    canvas.drawLine(Offset(mid - 8.0, -8.0), Offset(mid + 8.0, 8.0), xPaint)
+    canvas.drawLine(Offset(mid - 8.0, 8.0), Offset(mid + 8.0, -8.0), xPaint)
+
+  _drawGround(canvas: Canvas, p: Offset, isSelected: bool) -> void:
+    paint = Paint()
+    paint.color = if isSelected: Color(0xFF38BDF8) else: Color(0xFF94A3B8)
+    paint.strokeWidth = 2.2
+    paint.strokeCap = StrokeCap.round
+    canvas.drawLine(p, Offset(p.dx, p.dy + 12.0), paint)
+    canvas.drawLine(Offset(p.dx - 12.0, p.dy + 12.0), Offset(p.dx + 12.0, p.dy + 12.0), paint)
+    canvas.drawLine(Offset(p.dx - 8.0, p.dy + 17.0), Offset(p.dx + 8.0, p.dy + 17.0), paint)
+    canvas.drawLine(Offset(p.dx - 4.0, p.dy + 22.0), Offset(p.dx + 4.0, p.dy + 22.0), paint)
+
+  _drawCurrentOrbs(
+    canvas: Canvas,
+    a: Offset,
+    b: Offset,
+    convCurrent: double,
+    baseColor: Color,
+    isWire: bool required
+  ) -> void:
+    len = (b - a).distance
+    if len < 12.0:
+      return
+    absI = convCurrent.abs()
+    forward = if electronFlow: (convCurrent < 0.0) else: (convCurrent > 0.0)
+    speed = (0.6 + math.log(1.0 + absI * 3.0) * 0.85).clamp(0.4, 3.2).toDouble()
+    count = math.max<int>(1, (len / 72.0).round()).clamp(1, 5).toInt()
+    dotColor = if isWire: Color(0xFF2DD4BF) else: baseColor
+
+    haloP = Paint()
+    haloP.color = dotColor.withValues(alpha: 0.35)
+    haloP.maskFilter = MaskFilter.blur(BlurStyle.normal, 4.0)
+    orbP = Paint()
+    orbP.color = dotColor
+    coreP = Paint()
+    coreP.color = Colors.white
+
+    for i in 0..<count:
+      var frac: double = (i / count + phase * speed) % 1.0
+      if not forward:
+        frac = 1.0 - frac
+      pos = Offset.lerp(a, b, frac)!
+      canvas.drawCircle(pos, 8.0, haloP)
+      canvas.drawCircle(pos, 4.0, orbP)
+      canvas.drawCircle(pos, 1.8, coreP)
+
+  _drawComponentAnnotations(
+    canvas: Canvas,
+    c: CircuitComponent,
+    a: Offset,
+    b: Offset,
+    convCurrent: double,
+    baseColor: Color
+  ) -> void:
+    mid = Offset((a.dx + b.dx) / 2.0, (a.dy + b.dy) / 2.0)
+    diff = b - a
+    len = diff.distance
+    if len < 8.0:
+      return
+    var nx: double = -diff.dy / len
+    var ny: double = diff.dx / len
+    if ny > 0.2:
+      nx = -nx
+      ny = -ny
+
+    if c.kind != CircuitComponentType.wire:
+      valLabel = if c.caption.isNotEmpty: c.caption else: c.formattedValue
+      valPos = Offset(mid.dx - nx * 22.0, mid.dy - ny * 22.0)
+      _paintCenteredText(canvas, valLabel, valPos, color: baseColor, size: 11.5, bold: true)
+
+    if showCurrents and convCurrent.abs() > 1e-3:
+      showOnWire = c.kind == CircuitComponentType.wire and len >= 90.0
+      if c.kind != CircuitComponentType.wire or showOnWire:
+        forward = if electronFlow: (convCurrent < 0.0) else: (convCurrent > 0.0)
+        dirVec = if forward: (b - a) else: (a - b)
+        arrow = _directionArrow(dirVec)
+        iStr = _fmtBoardAmp(convCurrent.abs())
+        pillPos = Offset(mid.dx + nx * 24.0, mid.dy + ny * 24.0)
+        _paintPill(
+          canvas,
+          "{iStr} {arrow}",
+          pillPos,
+          borderColor: if c.kind == CircuitComponentType.wire: Color(0xFF2DD4BF) else: baseColor,
+          textColor: if c.kind == CircuitComponentType.wire: Color(0xFF5EEAD4) else: baseColor
+        )
+
+  _drawJunctionsAndNodeLabels(canvas: Canvas) -> void:
+    counts = Map<GridPoint, int>()
+    for c in doc.components:
+      counts[c.p1] = (counts[c.p1] ?? 0) + 1
+      if not compIsOneTerminal(c.kind):
+        counts[c.p2] = (counts[c.p2] ?? 0) + 1
+
+    dotP = Paint()
+    dotP.color = Colors.white
+    for e in counts.entries:
+      pos = _pt(e.key)
+      if e.value >= 2:
+        rad = if e.value >= 3: 4.8 else: 3.2
+        canvas.drawCircle(pos, rad, dotP)
+
+    for entry in doc.namedNodes.entries:
+      nodeName = entry.key
+      if nodeName.startsWith("Bat") or nodeName.startsWith("BotR"):
+        continue
+      pos = _pt(entry.value)
+      v = dc.pointVoltages[entry.value]
+      vTag = if showVoltages and v != null: " {_fmtBoardVolt(v)}" else: ""
+      _paintText(
+        canvas,
+        "{nodeName}{vTag}",
+        Offset(pos.dx + 7.0, pos.dy - 17.0),
+        color: Color(0xFFE2E8F0),
+        size: 10.5,
+        bold: true
+      )
+
+  _paintPill(
+    canvas: Canvas,
+    text: String,
+    center: Offset,
+    borderColor: Color required,
+    textColor: Color required
+  ) -> void:
+    tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: textColor,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          fontFamily: "JetBrainsMono"
+        )
+      ),
+      textDirection: TextDirection.ltr
+    )
+    tp.layout()
+
+    rect = RRect.fromRectAndRadius(
+      Rect.fromCenter(center: center, width: tp.width + 12.0, height: tp.height + 6.0),
+      Radius.circular(6.0)
+    )
+    bgP = Paint()
+    bgP.color = Color(0xE60B1219)
+    canvas.drawRRect(rect, bgP)
+
+    borderP = Paint()
+    borderP.color = borderColor.withValues(alpha: 0.7)
+    borderP.style = PaintingStyle.stroke
+    borderP.strokeWidth = 1.0
+    canvas.drawRRect(rect, borderP)
+
+    tp.paint(canvas, Offset(center.dx - tp.width / 2.0, center.dy - tp.height / 2.0))
+
+  _paintText(
+    canvas: Canvas,
+    text: String,
+    pos: Offset,
+    color: Color required,
+    size: double required,
+    bold: bool = false
+  ) -> void:
+    tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: color,
+          fontSize: size,
+          fontWeight: if bold: FontWeight.w700 else: FontWeight.w500,
+          fontFamily: "JetBrainsMono"
+        )
+      ),
+      textDirection: TextDirection.ltr
+    )
+    tp.layout()
+    tp.paint(canvas, pos)
+
+  _paintCenteredText(
+    canvas: Canvas,
+    text: String,
+    center: Offset,
+    color: Color required,
+    size: double required,
+    bold: bool = false
+  ) -> void:
+    tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: color,
+          fontSize: size,
+          fontWeight: if bold: FontWeight.w700 else: FontWeight.w500,
+          fontFamily: "JetBrainsMono"
+        )
+      ),
+      textDirection: TextDirection.ltr
+    )
+    tp.layout()
+    tp.paint(canvas, Offset(center.dx - tp.width / 2.0, center.dy - tp.height / 2.0))
+
+  @override
+  shouldRepaint(oldDelegate: CustomPainter) -> bool = true

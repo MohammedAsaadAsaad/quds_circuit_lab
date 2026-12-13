@@ -1,0 +1,23 @@
+# نقطة الدخول المستقلة لمختبر قدس للدارات الكهربائية (Quds Circuit Lab) — مبني 100% بلغة قدس (AOT + مفسر قدس الحي)
+use package:flutter/material.dart
+use quds_circuit_workbench
+
+main() -> void:
+  runApp(QudsCircuitLabApp())
+
+class QudsCircuitLabApp extends StatelessWidget:
+  @override
+  build(context: BuildContext) -> Widget:
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: "Quds Circuit Lab",
+      themeMode: ThemeMode.dark,
+      darkTheme: ThemeData(
+        useMaterial3: true,
+        brightness: Brightness.dark,
+        fontFamily: "Cairo",
+        colorSchemeSeed: Color(0xFF0EA5E9),
+        scaffoldBackgroundColor: Color(0xFF0B1117)
+      ),
+      home: QudsCircuitWorkbench()
+    )

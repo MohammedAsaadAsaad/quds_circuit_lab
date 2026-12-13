@@ -1,0 +1,927 @@
+# النواة المستقلة لمختبر قدس للدارات الكهربائية (QudsKernel + host:circuit + host:circuit_ui + مفسر قدس الحي) — 100% قدس
+use package:flutter/foundation.dart
+use package:quds/editor_engine.dart
+use package:quds/interpreter.dart
+use circuit_model
+use circuit_presets
+use circuit_solver
+
+class CircuitScriptRunReport:
+  succeeded: bool required
+  printedLines: List<String> required
+  elapsedMs: int required
+  error: String? = null
+
+/// وحدة التحكم الرئيسية للنواة المبنية بالكامل فوق QudsKernel:
+/// تربط اللوحة التفاعلية ثنائياً مع مفسّر لغة قدس 1.2 والذاكرة الصفرية النسخ (QudsHostHandle).
+class QudsCircuitKernelHost extends ChangeNotifier:
+  _solver: CircuitSolver = CircuitSolver()
+  document: CircuitDocument = CircuitDocument()
+
+  var _kernel: QudsKernel? = null
+  var _dcResult: CircuitDcResult? = null
+  var _transientResult: CircuitTransientResult? = null
+  var _sweepResult: CircuitSweepResult? = null
+  var _lastDcHandle: QudsHostHandle? = null
+  var _lastTransientHandle: QudsHostHandle? = null
+  var _lastSweepHandle: QudsHostHandle? = null
+
+  var _qudsSource: String = ""
+  var _selectedComponentId: String? = null
+  var _simulationRunning: bool = true
+  var _electronFlow: bool = true
+  var _showVoltages: bool = true
+  var _showCurrents: bool = true
+  var _activePresetId: String = "wheatstone_bridge"
+  var _lastReport: CircuitScriptRunReport = CircuitScriptRunReport(
+    succeeded: true,
+    printedLines: [],
+    elapsedMs: 0
+  )
+
+  _undoStack: List<CircuitDocument> = []
+  _redoStack: List<CircuitDocument> = []
+  var _inScriptRun: bool = false
+  var _pendingExternalNotify: bool = false
+
+  init():
+    _kernel = _buildKernel()
+    _dcResult = _solver.solveDc(document)
+
+  property kernel: QudsKernel:
+    get = _kernel!
+
+  property dcResult: CircuitDcResult:
+    get = _dcResult!
+
+  property transientResult: CircuitTransientResult?:
+    get = _transientResult
+
+  property sweepResult: CircuitSweepResult?:
+    get = _sweepResult
+
+  property lastDcHandle: QudsHostHandle?:
+    get = _lastDcHandle
+
+  property lastTransientHandle: QudsHostHandle?:
+    get = _lastTransientHandle
+
+  property lastSweepHandle: QudsHostHandle?:
+    get = _lastSweepHandle
+
+  property qudsSource: String:
+    get = _qudsSource
+
+  property selectedComponentId: String?:
+    get = _selectedComponentId
+
+  property selectedComponent: CircuitComponent?:
+    get:
+      sid = _selectedComponentId
+      if sid == null:
+        return null
+      return document.byId(sid)
+
+  property simulationRunning: bool:
+    get = _simulationRunning
+
+  property electronFlow: bool:
+    get = _electronFlow
+
+  property showVoltages: bool:
+    get = _showVoltages
+
+  property showCurrents: bool:
+    get = _showCurrents
+
+  property activePresetId: String:
+    get = _activePresetId
+
+  property lastReport: CircuitScriptRunReport:
+    get = _lastReport
+
+  property canUndo: bool:
+    get = _undoStack.isNotEmpty
+
+  property canRedo: bool:
+    get = _redoStack.isNotEmpty
+
+  createEditorEngine() -> QudsEditorEngine = QudsEditorEngine.fromKernel(kernel)
+
+  exportSchemaJson() -> String = kernel.toSchema().toJsonString()
+
+  setSimulationRunning(running: bool) -> void:
+    if _simulationRunning == running:
+      return
+    _simulationRunning = running
+    notifyListeners()
+
+  setElectronFlow(value: bool) -> void:
+    if _electronFlow == value:
+      return
+    _electronFlow = value
+    notifyListeners()
+
+  setShowVoltages(value: bool) -> void:
+    if _showVoltages == value:
+      return
+    _showVoltages = value
+    notifyListeners()
+
+  setShowCurrents(value: bool) -> void:
+    if _showCurrents == value:
+      return
+    _showCurrents = value
+    notifyListeners()
+
+  selectComponent(id: String?) -> void:
+    if _selectedComponentId == id:
+      return
+    _selectedComponentId = id
+    notifyListeners()
+
+  _pushUndo() -> void:
+    _undoStack.add(document.clone())
+    if _undoStack.length > 40:
+      _undoStack.removeAt(0)
+    _redoStack.clear()
+
+  undo() -> void:
+    if _undoStack.isEmpty:
+      return
+    _redoStack.add(document.clone())
+    document.replaceFrom(_undoStack.removeLast())
+    sid = _selectedComponentId
+    if sid != null and document.byId(sid) == null:
+      _selectedComponentId = null
+    _recomputeAfterVisualEdit()
+
+  redo() -> void:
+    if _redoStack.isEmpty:
+      return
+    _undoStack.add(document.clone())
+    document.replaceFrom(_redoStack.removeLast())
+    _recomputeAfterVisualEdit()
+
+  addComponentVisual(
+    kind: CircuitComponentType,
+    p1: GridPoint,
+    p2: GridPoint,
+    value: double? = null,
+    colorHex: String? = null,
+    pushUndo: bool = true
+  ) -> CircuitComponent:
+    if pushUndo:
+      _pushUndo()
+    id = document.nextIdFor(kind)
+    isProbed = kind == CircuitComponentType.resistor or kind == CircuitComponentType.capacitor or kind == CircuitComponentType.inductor or kind == CircuitComponentType.acSource
+    comp = CircuitComponent(
+      id: id,
+      kind: kind,
+      p1: p1,
+      p2: if compIsOneTerminal(kind): p1 else: p2,
+      value: value ?? compDefaultValue(kind),
+      colorHex: colorHex ?? compDefaultColorHex(kind),
+      probed: isProbed
+    )
+    document.upsert(comp)
+    _selectedComponentId = id
+    _recomputeAfterVisualEdit()
+    return comp
+
+  updateComponentVisual(updated: CircuitComponent, pushUndo: bool = true) -> void:
+    if pushUndo:
+      _pushUndo()
+    document.upsert(updated)
+    _recomputeAfterVisualEdit()
+
+  moveComponentVisual(id: String, dx: int, dy: int, pushUndo: bool = true) -> void:
+    if dx == 0 and dy == 0:
+      return
+    if pushUndo:
+      _pushUndo()
+    if document.moveBy(id, dx, dy):
+      _recomputeAfterVisualEdit()
+
+  moveTerminalVisual(
+    id: String,
+    isFirstTerminal: bool required,
+    target: GridPoint required,
+    pushUndo: bool = true
+  ) -> void:
+    comp = document.byId(id)
+    if comp == null:
+      return
+    if compIsOneTerminal(comp.kind):
+      if comp.p1 == target:
+        return
+      if pushUndo:
+        _pushUndo()
+      document.upsert(copyComp(comp, p1: target, p2: target))
+      _recomputeAfterVisualEdit()
+      return
+    other = if isFirstTerminal: comp.p2 else: comp.p1
+    if target == other:
+      return
+    cur = if isFirstTerminal: comp.p1 else: comp.p2
+    if cur == target:
+      return
+    if pushUndo:
+      _pushUndo()
+    nextComp = if isFirstTerminal: copyComp(comp, p1: target) else: copyComp(comp, p2: target)
+    document.upsert(nextComp)
+    _recomputeAfterVisualEdit()
+
+  toggleSwitchVisual(id: String) -> void:
+    comp = document.byId(id)
+    if comp == null or comp.kind != CircuitComponentType.switchComp:
+      return
+    _pushUndo()
+    document.upsert(copyComp(comp, closed: not comp.closed))
+    _recomputeAfterVisualEdit()
+
+  rotateSelected90() -> void:
+    id = _selectedComponentId
+    if id == null:
+      return
+    _pushUndo()
+    if document.rotate90(id):
+      _recomputeAfterVisualEdit()
+
+  flipSelected() -> void:
+    id = _selectedComponentId
+    if id == null:
+      return
+    _pushUndo()
+    if document.flip(id):
+      _recomputeAfterVisualEdit()
+
+  deleteComponentVisual(id: String) -> void:
+    _pushUndo()
+    if document.remove(id):
+      if _selectedComponentId == id:
+        _selectedComponentId = null
+      _recomputeAfterVisualEdit()
+
+  clearBoardVisual() -> void:
+    _pushUndo()
+    document.clear()
+    document.title = "CUSTOM CIRCUIT"
+    document.subtitle = "Drag components from palette or write Quds code"
+    _selectedComponentId = null
+    _sweepResult = null
+    _transientResult = null
+    _recomputeAfterVisualEdit()
+
+  syncCodeFromBoard() -> void:
+    _qudsSource = document.toQudsSource()
+    notifyListeners()
+
+  _recomputeAfterVisualEdit() -> void:
+    _solveDcInternal()
+    _solveTransientInternalIfRelevant()
+    _qudsSource = document.toQudsSource()
+    notifyListeners()
+
+  loadPreset(preset: CircuitPreset) async -> Future<CircuitScriptRunReport>:
+    _activePresetId = preset.id
+    _selectedComponentId = null
+    _sweepResult = null
+    _transientResult = null
+    _undoStack.clear()
+    _redoStack.clear()
+    return await runQudsCode(preset.source, pushUndo: false)
+
+  _notifyExternalMutation(syncCode: bool = false) -> void:
+    if _inScriptRun:
+      return
+    if syncCode:
+      _qudsSource = document.toQudsSource()
+    if _pendingExternalNotify:
+      return
+    _pendingExternalNotify = true
+    Future<void>.microtask(() -> :
+      _pendingExternalNotify = false
+      notifyListeners()
+    )
+
+  runQudsCode(source: String, pushUndo: bool = true) async -> Future<CircuitScriptRunReport>:
+    sw = Stopwatch()
+    sw.start()
+    backup = document.clone()
+    prevSweep = _sweepResult
+    prevTrans = _transientResult
+    if pushUndo:
+      _pushUndo()
+
+    _qudsSource = source
+    _sweepResult = null
+    _inScriptRun = true
+
+    session = kernel.createSession(allowTopLevelRebind: true)
+    try:
+      runRes = await session.run(source, file: "circuit.quds")
+      sw.stop()
+
+      if not runRes.succeeded:
+        document.replaceFrom(backup)
+        _sweepResult = prevSweep
+        _transientResult = prevTrans
+        _lastReport = CircuitScriptRunReport(
+          succeeded: false,
+          printedLines: List<String>.of(runRes.printedLines),
+          elapsedMs: sw.elapsedMilliseconds,
+          error: "{runRes.error}"
+        )
+        notifyListeners()
+        return _lastReport
+
+      ranExplicitSolve = _lastDcHandle != null
+      ranExplicitTransient = _transientResult != null and not identical(_transientResult, prevTrans)
+      var nonGroundCount: int = 0
+      for c in document.components:
+        if c.kind != CircuitComponentType.ground:
+          nonGroundCount += 1
+      if not ranExplicitSolve or dcResult.branches.length != nonGroundCount:
+        _solveDcInternal()
+      if not ranExplicitTransient:
+        _solveTransientInternalIfRelevant()
+      sid = _selectedComponentId
+      if sid != null and document.byId(sid) == null:
+        _selectedComponentId = null
+
+      _lastReport = CircuitScriptRunReport(
+        succeeded: true,
+        printedLines: List<String>.of(runRes.printedLines),
+        elapsedMs: sw.elapsedMilliseconds
+      )
+      notifyListeners()
+      return _lastReport
+    finally:
+      _inScriptRun = false
+      await session.dispose()
+
+  runTransientNow(duration: double = 0.4, steps: int = 200) -> void:
+    _solveTransientInternal(duration: duration, steps: steps)
+    notifyListeners()
+
+  runSweepNow(
+    componentId: String,
+    from: double required,
+    to: double required,
+    steps: int = 25,
+    probeId: String? = null
+  ) -> void:
+    sw = _solver.sweepParameter(
+      document,
+      componentId: componentId,
+      from: from,
+      to: to,
+      steps: steps,
+      probeId: probeId
+    )
+    _sweepResult = sw
+    if _lastSweepHandle != null:
+      kernel.handles.release(_lastSweepHandle)
+    meta = Map<String, Object?>()
+    meta["componentId"] = componentId
+    meta["probeId"] = sw.probeId
+    meta["steps"] = sw.parameterValues.length
+    _lastSweepHandle = kernel.handles.put<CircuitSweepResult>("CircuitSweep", sw, meta: meta)
+    notifyListeners()
+
+  _solveDcInternal() -> void:
+    res = _solver.solveDc(document)
+    _dcResult = res
+    if _lastDcHandle != null:
+      kernel.handles.release(_lastDcHandle)
+    meta = Map<String, Object?>()
+    meta["totalCurrent"] = res.totalCurrent
+    meta["totalPower"] = res.totalPower
+    meta["converged"] = res.converged
+    _lastDcHandle = kernel.handles.put<CircuitDcResult>("CircuitDcResult", res, meta: meta)
+
+  _solveTransientInternal(duration: double = 0.4, steps: int = 200) -> void:
+    tr = _solver.solveTransient(document, duration: duration, steps: steps)
+    _transientResult = tr
+    if _lastTransientHandle != null:
+      kernel.handles.release(_lastTransientHandle)
+    meta = Map<String, Object?>()
+    meta["duration"] = tr.duration
+    meta["samples"] = tr.sampleCount
+    _lastTransientHandle = kernel.handles.put<CircuitTransientResult>("CircuitTransient", tr, meta: meta)
+
+  _solveTransientInternalIfRelevant() -> void:
+    var hasDynamic: bool = false
+    for c in document.components:
+      if c.kind == CircuitComponentType.acSource or c.kind == CircuitComponentType.capacitor or c.kind == CircuitComponentType.inductor:
+        hasDynamic = true
+        break
+    _solveTransientInternal(
+      duration: if hasDynamic: 0.45 else: 0.2,
+      steps: if hasDynamic: 200 else: 100
+    )
+
+  _requirePoint(raw: Object?, fnName: String, argName: String) -> GridPoint:
+    pt = document.resolveNode(raw)
+    if pt == null:
+      throw ArgumentError("{fnName}(): invalid schematic point for `{argName}`: {raw}. Pass a named node (\"Top\") or [x, y] grid coordinates.")
+    return pt
+
+  _asDouble(v: Object?, fallback: double) -> double:
+    if v is num:
+      return v.toDouble()
+    return fallback
+
+  _asInt(v: Object?, fallback: int) -> int:
+    if v is num:
+      return v.toInt()
+    return fallback
+
+  _addTwoTerminal(
+    k: CircuitComponentType,
+    pos: List<Object?>,
+    named: Map<String, Object?>,
+    valueKey: String required,
+    defaultVal: double? = null
+  ) -> String:
+    rawId = named["id"] ?? (if pos.isNotEmpty: pos[0] else: document.nextIdFor(k))
+    id = "{rawId}"
+    p1 = _requirePoint(named["from"] ?? (if pos.length > 1: pos[1] else: null), compCodeName(k), "from")
+    p2 = _requirePoint(named["to"] ?? (if pos.length > 2: pos[2] else: null), compCodeName(k), "to")
+    rawVal = named[valueKey] ?? named["value"] ?? (if pos.length > 3: pos[3] else: null)
+    val = _asDouble(rawVal, defaultVal ?? compDefaultValue(k))
+    comp = CircuitComponent(
+      id: id,
+      kind: k,
+      p1: p1,
+      p2: p2,
+      value: val,
+      frequency: _asDouble(named["freq"] ?? named["frequency"], 5.0),
+      phaseDeg: _asDouble(named["phase"], 0.0),
+      closed: named["closed"] != false,
+      caption: "{named['label'] ?? ''}",
+      colorHex: "{named['color'] ?? compDefaultColorHex(k)}",
+      probed: named["probed"] == true
+    )
+    document.upsert(comp)
+    return id
+
+  _buildKernel() -> QudsKernel:
+    b = QudsKernelBuilder(
+      "quds_circuit_lab",
+      version: "1.1.0",
+      description: "Standalone electrical circuit SPICE/MNA simulation & interactive schematic workbench kernel written 100% in Quds."
+    )
+
+    b.capability(
+      "circuit.sim",
+      apiVersion: 1,
+      description: "Construct, modify, and simulate electrical circuits."
+    )
+
+    b.defineModule(
+      "host:circuit",
+      (mod: QudsHostModuleBuilder, ctx: QudsKernelContext) -> :
+        mod.function(
+          "clear",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            document.clear()
+            return true
+          ,
+          capability: "circuit.sim",
+          signature: r"clear() -> bool",
+          documentation: "Clears all components and named nodes from the schematic."
+        )
+
+        mod.function(
+          "title",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            rawTitle = named["title"] ?? (if pos.isNotEmpty: pos[0] else: "")
+            document.title = "{rawTitle}"
+            if named["subtitle"] != null:
+              document.subtitle = "{named['subtitle']}"
+            return true
+          ,
+          signature: r"title(title: String, {subtitle?: String}) -> bool",
+          documentation: "Sets the schematic title and optional subtitle banner."
+        )
+
+        mod.function(
+          "node",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            rawName = named["name"] ?? (if pos.isNotEmpty: pos[0] else: "")
+            nodeName = "{rawName}"
+            x = _asInt(named["x"] ?? (if pos.length > 1: pos[1] else: 0), 0)
+            y = _asInt(named["y"] ?? (if pos.length > 2: pos[2] else: 0), 0)
+            document.defineNamedNode(nodeName, GridPoint(x, y))
+            return nodeName
+          ,
+          capability: "circuit.sim",
+          signature: r"node(name: String, x: int, y: int) -> String",
+          documentation: "Defines a named schematic grid point usable as `from`/`to` endpoints."
+        )
+
+        mod.function(
+          "battery",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.dcSource, pos, named, valueKey: "voltage"),
+          capability: "circuit.sim",
+          signature: r"battery(id: String, from: any, to: any, {voltage?: double, label?: String, color?: String, probed?: bool}) -> String",
+          documentation: "Adds a DC voltage source (`from` = `+`, `to` = `-`)."
+        )
+
+        mod.function(
+          "acSource",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.acSource, pos, named, valueKey: "voltage"),
+          capability: "circuit.sim",
+          signature: r"acSource(id: String, from: any, to: any, {voltage?: double, freq?: double, phase?: double, color?: String, probed?: bool}) -> String",
+          documentation: "Adds an AC sinusoidal voltage source."
+        )
+
+        mod.function(
+          "currentSource",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.currentSource, pos, named, valueKey: "current"),
+          capability: "circuit.sim",
+          signature: r"currentSource(id: String, from: any, to: any, {current?: double, color?: String}) -> String",
+          documentation: "Adds a DC current source driving current from `from` to `to`."
+        )
+
+        mod.function(
+          "resistor",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.resistor, pos, named, valueKey: "ohms"),
+          capability: "circuit.sim",
+          signature: r"resistor(id: String, from: any, to: any, {ohms?: double, label?: String, color?: String, probed?: bool}) -> String",
+          documentation: "Adds a resistor with resistance in Ohms."
+        )
+
+        mod.function(
+          "capacitor",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.capacitor, pos, named, valueKey: "uF"),
+          capability: "circuit.sim",
+          signature: r"capacitor(id: String, from: any, to: any, {uF?: double, label?: String, color?: String, probed?: bool}) -> String",
+          documentation: "Adds a capacitor with capacitance in microfarads (µF)."
+        )
+
+        mod.function(
+          "inductor",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.inductor, pos, named, valueKey: "mH"),
+          capability: "circuit.sim",
+          signature: r"inductor(id: String, from: any, to: any, {mH?: double, label?: String, color?: String, probed?: bool}) -> String",
+          documentation: "Adds an inductor with inductance in millihenrys (mH)."
+        )
+
+        mod.function(
+          "diode",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.diode, pos, named, valueKey: "vf"),
+          capability: "circuit.sim",
+          signature: r"diode(id: String, from: any, to: any, {vf?: double, label?: String, color?: String, probed?: bool}) -> String",
+          documentation: "Adds a nonlinear silicon/ideal diode (`from` = anode, `to` = cathode)."
+        )
+
+        mod.function(
+          "led",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.led, pos, named, valueKey: "vf"),
+          capability: "circuit.sim",
+          signature: r"led(id: String, from: any, to: any, {vf?: double, label?: String, color?: String, probed?: bool}) -> String",
+          documentation: "Adds an interactive Light-Emitting Diode whose brightness scales with current."
+        )
+
+        mod.function(
+          "switchComp",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.switchComp, pos, named, valueKey: "value"),
+          capability: "circuit.sim",
+          signature: r"switchComp(id: String, from: any, to: any, {closed?: bool, label?: String, color?: String}) -> String",
+          documentation: "Adds an interactive SPST switch."
+        )
+
+        mod.function(
+          "lamp",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> _addTwoTerminal(CircuitComponentType.lamp, pos, named, valueKey: "ohms"),
+          capability: "circuit.sim",
+          signature: r"lamp(id: String, from: any, to: any, {ohms?: double, label?: String, color?: String, probed?: bool}) -> String",
+          documentation: "Adds an incandescent lamp load whose thermal glow scales with power."
+        )
+
+        mod.function(
+          "wire",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            p1 = _requirePoint(named["from"] ?? (if pos.isNotEmpty: pos[0] else: null), "wire", "from")
+            p2 = _requirePoint(named["to"] ?? (if pos.length > 1: pos[1] else: null), "wire", "to")
+            id = "{named['id'] ?? document.nextIdFor(CircuitComponentType.wire)}"
+            document.upsert(CircuitComponent(
+              id: id,
+              kind: CircuitComponentType.wire,
+              p1: p1,
+              p2: p2,
+              value: 0.0,
+              colorHex: "{named['color'] ?? compDefaultColorHex(CircuitComponentType.wire)}"
+            ))
+            return id
+          ,
+          capability: "circuit.sim",
+          signature: r"wire(from: any, to: any, {id?: String, color?: String}) -> String",
+          documentation: "Connects two schematic points with a low-resistance wire carrying animated current."
+        )
+
+        mod.function(
+          "ground",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            pt = _requirePoint(named["at"] ?? (if pos.isNotEmpty: pos[0] else: null), "ground", "at")
+            id = "{named['id'] ?? document.nextIdFor(CircuitComponentType.ground)}"
+            document.upsert(CircuitComponent(
+              id: id,
+              kind: CircuitComponentType.ground,
+              p1: pt,
+              p2: pt,
+              value: 0.0,
+              colorHex: compDefaultColorHex(CircuitComponentType.ground)
+            ))
+            return id
+          ,
+          capability: "circuit.sim",
+          signature: r"ground(at: any, {id?: String}) -> String",
+          documentation: "Places a 0V ground reference node at the specified point."
+        )
+
+        mod.function(
+          "setParam",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            id = "{named['id'] ?? (if pos.isNotEmpty: pos[0] else: '')}"
+            val = _asDouble(named["value"] ?? (if pos.length > 1: pos[1] else: 0), 0.0)
+            existing = document.byId(id)
+            if existing == null:
+              return false
+            document.upsert(copyComp(existing, value: val))
+            _notifyExternalMutation(syncCode: true)
+            return true
+          ,
+          capability: "circuit.sim",
+          signature: r"setParam(id: String, value: double) -> bool",
+          documentation: "Updates a component's primary value (Ohms, Volts, µF, mH)."
+        )
+
+        mod.function(
+          "scaleSources",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            factor = _asDouble(named["factor"] ?? (if pos.isNotEmpty: pos[0] else: 1.0), 1.0)
+            for c in document.components:
+              if c.kind == CircuitComponentType.dcSource or c.kind == CircuitComponentType.acSource:
+                document.upsert(copyComp(c, value: (c.value * factor).clamp(0.5, 240.0).toDouble()))
+            _notifyExternalMutation(syncCode: true)
+            return true
+          ,
+          capability: "circuit.sim",
+          signature: r"scaleSources(factor: double) -> bool",
+          documentation: "Scales all voltage sources in the active circuit by `factor`."
+        )
+
+        mod.function(
+          "toggleSwitch",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            id = "{named['id'] ?? (if pos.isNotEmpty: pos[0] else: '')}"
+            existing = document.byId(id)
+            if existing == null or existing.kind != CircuitComponentType.switchComp:
+              return false
+            nextClosed = not existing.closed
+            document.upsert(copyComp(existing, closed: nextClosed))
+            _notifyExternalMutation(syncCode: true)
+            return nextClosed
+          ,
+          capability: "circuit.sim",
+          signature: r"toggleSwitch(id: String) -> bool",
+          documentation: "Toggles an SPST switch open/closed and returns its new state."
+        )
+
+        mod.function(
+          "remove",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            id = "{named['id'] ?? (if pos.isNotEmpty: pos[0] else: '')}"
+            removed = document.remove(id)
+            if removed:
+              _notifyExternalMutation(syncCode: true)
+            return removed
+          ,
+          capability: "circuit.sim",
+          signature: r"remove(id: String) -> bool",
+          documentation: "Removes a component by ID."
+        )
+
+        mod.function(
+          "solve",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            _solveDcInternal()
+            summary = dcResult.toQudsSummaryMap()
+            summary["handle"] = _lastDcHandle
+            return summary
+          ,
+          capability: "circuit.sim",
+          signature: r"solve() -> Map",
+          documentation: "Runs the MNA + nonlinear diode DC solver, stores a zero-copy handle, and returns totalCurrent, req, totalPower, nodes, and branches."
+        )
+
+        mod.function(
+          "currentOf",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            id = "{named['id'] ?? (if pos.isNotEmpty: pos[0] else: '')}"
+            br = dcResult.branch(id)
+            v = if br != null: br.current.abs() else: 0.0
+            return double.parse(v.toStringAsFixed(4))
+          ,
+          signature: r"currentOf(id: String) -> double",
+          documentation: "Returns the magnitude of current (Amps) through component `id`."
+        )
+
+        mod.function(
+          "voltageOf",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            id = "{named['id'] ?? (if pos.isNotEmpty: pos[0] else: '')}"
+            br = dcResult.branch(id)
+            v = if br != null: br.voltageDrop else: 0.0
+            return double.parse(v.toStringAsFixed(4))
+          ,
+          signature: r"voltageOf(id: String) -> double",
+          documentation: "Returns the voltage drop (Volts) across component `id`."
+        )
+
+        mod.function(
+          "powerOf",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            id = "{named['id'] ?? (if pos.isNotEmpty: pos[0] else: '')}"
+            br = dcResult.branch(id)
+            v = if br != null: br.power.abs() else: 0.0
+            return double.parse(v.toStringAsFixed(4))
+          ,
+          signature: r"powerOf(id: String) -> double",
+          documentation: "Returns the power (Watts) dissipated/delivered by component `id`."
+        )
+
+        mod.function(
+          "nodeVoltage",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            nodeName = "{named['name'] ?? (if pos.isNotEmpty: pos[0] else: '')}"
+            v = dcResult.nodeVoltages[nodeName] ?? 0.0
+            return double.parse(v.toStringAsFixed(4))
+          ,
+          signature: r"nodeVoltage(name: String) -> double",
+          documentation: "Returns the solved potential (Volts) of a named node."
+        )
+
+        mod.function(
+          "simulateTransient",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            duration = _asDouble(named["duration"] ?? (if pos.isNotEmpty: pos[0] else: null), 0.4)
+            steps = _asInt(named["steps"] ?? (if pos.length > 1: pos[1] else: null), 200)
+            _solveTransientInternal(duration: duration, steps: steps)
+            _notifyExternalMutation()
+            return _lastTransientHandle
+          ,
+          capability: "circuit.sim",
+          signature: r"simulateTransient({duration?: double, steps?: int}) -> Handle",
+          documentation: "Runs a Backward-Euler time-domain simulation and returns a zero-copy Float64List waveform handle."
+        )
+
+        mod.function(
+          "sweep",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            id = "{named['id'] ?? (if pos.isNotEmpty: pos[0] else: '')}"
+            fromV = _asDouble(named["from"], 1.0)
+            toV = _asDouble(named["to"], 20.0)
+            steps = _asInt(named["steps"], 20)
+            rawProbe = named["probeId"]
+            probeId = if rawProbe is String: rawProbe else: null
+            sw = _solver.sweepParameter(
+              document,
+              componentId: id,
+              from: fromV,
+              to: toV,
+              steps: steps,
+              probeId: probeId
+            )
+            _sweepResult = sw
+            if _lastSweepHandle != null:
+              ctx.handles.release(_lastSweepHandle)
+            meta = Map<String, Object?>()
+            meta["componentId"] = id
+            meta["steps"] = sw.parameterValues.length
+            _lastSweepHandle = ctx.handles.put<CircuitSweepResult>("CircuitSweep", sw, meta: meta)
+            res = Map<Object?, Object?>()
+            res["handle"] = _lastSweepHandle
+            res["componentId"] = id
+            res["steps"] = sw.parameterValues.length
+            res["values"] = sw.parameterValues.toList()
+            res["currents"] = sw.probeCurrents.toList()
+            res["powers"] = sw.totalPowers.toList()
+            return res
+          ,
+          capability: "circuit.sim",
+          signature: r"sweep(id: String, {from?: double, to?: double, steps?: int, probeId?: String}) -> Map",
+          documentation: "Sweeps a component value across [from..to] and stores a zero-copy sweep curve handle."
+        )
+      ,
+      description: "Interactive SPICE/MNA electrical circuit construction, DC/Transient solving, and parameter sweeps."
+    )
+
+    b.defineModule(
+      "host:circuit_ui",
+      (mod: QudsHostModuleBuilder, ctx: QudsKernelContext) -> :
+        mod.function(
+          "board",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            props = Map<Object?, Object?>()
+            props["interactive"] = named["interactive"] != false
+            props["height"] = named["height"] ?? 320.0
+            fb = Map<Object?, Object?>()
+            fb["type"] = "card"
+            fb["title"] = "Circuit Schematic"
+            fb["subtitle"] = "Native circuit:board widget requires Quds Circuit Lab."
+            out = Map<Object?, Object?>()
+            out["type"] = "custom"
+            out["name"] = "circuit:board"
+            out["props"] = props
+            out["fallback"] = fb
+            return out
+          ,
+          signature: r"board({interactive?: bool, height?: double}) -> Map",
+          documentation: "Embeds the native interactive schematic canvas widget."
+        )
+
+        mod.function(
+          "scope",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            t = "{named['title'] ?? 'Oscilloscope'}"
+            props = Map<Object?, Object?>()
+            props["waveform"] = named["waveform"] ?? _lastTransientHandle
+            props["sweep"] = named["sweep"] ?? _lastSweepHandle
+            props["title"] = t
+            props["height"] = named["height"] ?? 200.0
+            fb = Map<Object?, Object?>()
+            fb["type"] = "card"
+            fb["title"] = t
+            fb["subtitle"] = "Native circuit:scope widget requires Quds Circuit Lab."
+            out = Map<Object?, Object?>()
+            out["type"] = "custom"
+            out["name"] = "circuit:scope"
+            out["props"] = props
+            out["fallback"] = fb
+            return out
+          ,
+          signature: r"scope({waveform?: Handle, sweep?: Handle, title?: String, height?: double}) -> Map",
+          documentation: "Embeds the zero-copy native oscilloscope reading Float64List waveforms directly from QudsKernel memory."
+        )
+
+        mod.function(
+          "equations",
+          (pos: List<Object?>, named: Map<String, Object?>, fctx: QudsCallContext) -> :
+            props = Map<Object?, Object?>()
+            props["title"] = "{named['title'] ?? 'Calculation Steps'}"
+            fb = Map<Object?, Object?>()
+            fb["type"] = "card"
+            fb["title"] = "Calculation Steps"
+            fb["subtitle"] = "KCL / Ohm derivation panel."
+            out = Map<Object?, Object?>()
+            out["type"] = "custom"
+            out["name"] = "circuit:equations"
+            out["props"] = props
+            out["fallback"] = fb
+            return out
+          ,
+          signature: r"equations({title?: String}) -> Map",
+          documentation: "Embeds the live step-by-step KCL & Ohm's law equation panel."
+        )
+      ,
+      description: "Declarative UI builders for native Quds Circuit Lab Flutter widgets."
+    )
+
+    b.widgetDescriptor(QudsWidgetDescriptor(
+      name: "circuit:board",
+      description: "Interactive drag-and-drop electrical schematic board with 60 FPS animated electron/current flow.",
+      props: [
+        QudsWidgetPropSpec(name: "interactive", type: "bool", defaultValue: true),
+        QudsWidgetPropSpec(name: "height", type: "double", defaultValue: 320.0)
+      ]
+    ))
+    b.widgetDescriptor(QudsWidgetDescriptor(
+      name: "circuit:scope",
+      description: "Zero-copy multi-channel oscilloscope & parameter sweep plotter reading Float64List handles from QudsKernel.",
+      props: [
+        QudsWidgetPropSpec(name: "waveform", type: "Handle<CircuitTransient>"),
+        QudsWidgetPropSpec(name: "sweep", type: "Handle<CircuitSweep>"),
+        QudsWidgetPropSpec(name: "title", type: "String", defaultValue: "Oscilloscope"),
+        QudsWidgetPropSpec(name: "height", type: "double", defaultValue: 200.0)
+      ]
+    ))
+    b.widgetDescriptor(QudsWidgetDescriptor(
+      name: "circuit:equations",
+      description: "Step-by-step KCL, Node Voltage, Ohm's law, and Power calculation panel.",
+      props: [
+        QudsWidgetPropSpec(name: "title", type: "String")
+      ]
+    ))
+
+    return b.build()
+
+  @override
+  dispose() -> void:
+    if _kernel != null:
+      _kernel!.dispose()
+    super.dispose()

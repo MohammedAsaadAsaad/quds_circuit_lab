@@ -1,0 +1,462 @@
+# فاحص خصائص العنصر المحدد (تعديل القيمة، التردد، المفتاح، اللون، الدوران، المسح البارامتري) — 100% قدس
+use dart:math as math
+use package:flutter/material.dart
+use circuit_kernel
+use circuit_model
+
+class _ValueRangeSpec:
+  minV: double required
+  maxV: double required
+  presets: List<double> required
+
+_valueRangeFor(k: CircuitComponentType) -> _ValueRangeSpec:
+  if k == CircuitComponentType.dcSource or k == CircuitComponentType.acSource:
+    return _ValueRangeSpec(minV: 1.0, maxV: 48.0, presets: [5.0, 9.0, 10.0, 12.0, 24.0])
+  if k == CircuitComponentType.currentSource:
+    return _ValueRangeSpec(minV: 0.1, maxV: 10.0, presets: [0.5, 1.0, 2.0, 5.0])
+  if k == CircuitComponentType.resistor or k == CircuitComponentType.lamp:
+    return _ValueRangeSpec(minV: 0.5, maxV: 500.0, presets: [1.0, 2.0, 4.0, 10.0, 100.0, 220.0])
+  if k == CircuitComponentType.capacitor:
+    return _ValueRangeSpec(minV: 10.0, maxV: 1000.0, presets: [47.0, 100.0, 220.0, 500.0])
+  if k == CircuitComponentType.inductor:
+    return _ValueRangeSpec(minV: 5.0, maxV: 500.0, presets: [10.0, 50.0, 100.0, 220.0])
+  if k == CircuitComponentType.diode or k == CircuitComponentType.led:
+    return _ValueRangeSpec(minV: 0.3, maxV: 3.6, presets: [0.7, 1.8, 2.0, 3.2])
+  return _ValueRangeSpec(minV: 0.0, maxV: 10.0, presets: [])
+
+_fmtInspectorNum(v: double) -> String:
+  if (v - v.roundToDouble()).abs() < 1e-6:
+    return "{v.round()}"
+  return v.toStringAsFixed(2)
+
+_parseInspectorHex(raw: String) -> Color:
+  clean = raw.trim().replaceFirst("#", "")
+  if clean.length == 6:
+    v = int.tryParse("FF{clean}", radix: 16)
+    if v != null:
+      return Color(v)
+  return Color(0xFF38BDF8)
+
+_inspectorPaletteHex() -> List<String>:
+  return [
+    "#34D399",
+    "#38BDF8",
+    "#A78BFA",
+    "#FBBF24",
+    "#FB7185",
+    "#22D3EE",
+    "#4ADE80",
+    "#FDE047"
+  ]
+
+class ComponentInspectorWidget extends StatefulWidget:
+  host: QudsCircuitKernelHost required
+  isArabic: bool required
+  onSweepTriggered: VoidCallback? = null
+
+  @override
+  createState() -> State<ComponentInspectorWidget> = _ComponentInspectorWidgetState()
+
+class _ComponentInspectorWidgetState extends State<ComponentInspectorWidget>:
+  _valueCtrl: TextEditingController = TextEditingController()
+  _labelCtrl: TextEditingController = TextEditingController()
+  var _lastBoundId: String? = null
+
+  @override
+  dispose() -> void:
+    _valueCtrl.dispose()
+    _labelCtrl.dispose()
+    super.dispose()
+
+  _syncControllers(comp: CircuitComponent?) -> void:
+    if comp == null:
+      _lastBoundId = null
+      return
+    if _lastBoundId != comp.id:
+      _lastBoundId = comp.id
+      _valueCtrl.text = _fmtInspectorNum(comp.value)
+      _labelCtrl.text = comp.caption
+
+  @override
+  build(context: BuildContext) -> Widget:
+    comp = widget.host.selectedComponent
+    _syncControllers(comp)
+    ar = widget.isArabic
+
+    if comp == null:
+      return Container(
+        decoration: BoxDecoration(
+          color: Color(0xFF141E28),
+          borderRadius: BorderRadius.circular(14.0),
+          border: Border.all(color: Color(0xFF233242))
+        ),
+        padding: EdgeInsets.all(14.0),
+        child: Row(
+          children: [
+            Icon(Icons.tune, color: Color(0xFF38BDF8), size: 18.0),
+            SizedBox(width: 10.0),
+            Expanded(
+              child: Text(
+                if ar: "انقر على أي عنصر في الدارة لتعديل قيمته أو لونه أو اتجاهه، أو اسحب أطرافه لتوصيله." else: "Tap any component on the schematic to edit its value, color, or orientation, or drag its endpoints.",
+                style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.0)
+              )
+            )
+          ]
+        )
+      )
+
+    sol = widget.host.dcResult.branch(comp.id)
+    rangeSpec = _valueRangeFor(comp.kind)
+    compColor = _parseInspectorHex(comp.colorHex)
+    unitStr = compDefaultUnit(comp.kind)
+
+    var headerRow: List<Widget> = [
+      Container(
+        padding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 3.0),
+        decoration: BoxDecoration(
+          color: compColor.withValues(alpha: 0.18),
+          borderRadius: BorderRadius.circular(6.0),
+          border: Border.all(color: compColor)
+        ),
+        child: Text(
+          "{comp.id} • {compTitle(comp.kind, ar)}",
+          style: TextStyle(
+            color: compColor,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700
+          )
+        )
+      ),
+      Spacer()
+    ]
+
+    if not compIsOneTerminal(comp.kind):
+      headerRow.add(_ActionIconBtn(
+        icon: Icons.rotate_right,
+        tooltip: if ar: "تدوير 90°" else: "Rotate 90°",
+        onTap: widget.host.rotateSelected90
+      ))
+      headerRow.add(SizedBox(width: 4.0))
+      headerRow.add(_ActionIconBtn(
+        icon: Icons.swap_horiz,
+        tooltip: if ar: "عكس القطبية" else: "Flip Polarity",
+        onTap: widget.host.flipSelected
+      ))
+      headerRow.add(SizedBox(width: 4.0))
+
+    headerRow.add(_ActionIconBtn(
+      icon: Icons.delete_outline,
+      color: Color(0xFFFB7185),
+      tooltip: if ar: "حذف العنصر" else: "Delete",
+      onTap: () -> widget.host.deleteComponentVisual(comp.id)
+    ))
+
+    var colChildren: List<Widget> = [
+      Row(children: headerRow)
+    ]
+
+    if sol != null:
+      colChildren.add(SizedBox(height: 8.0))
+      colChildren.add(Directionality(
+        textDirection: TextDirection.ltr,
+        child: Wrap(
+          spacing: 8.0,
+          runSpacing: 4.0,
+          children: [
+            _TelemetryBadge(
+              caption: "I",
+              val: "{sol.current.abs().toStringAsFixed(3)} A",
+              color: Color(0xFF34D399)
+            ),
+            _TelemetryBadge(
+              caption: "ΔV",
+              val: "{sol.voltageDrop.toStringAsFixed(2)} V",
+              color: Color(0xFF38BDF8)
+            ),
+            _TelemetryBadge(
+              caption: "P",
+              val: "{sol.power.abs().toStringAsFixed(2)} W",
+              color: Color(0xFFFBBF24)
+            )
+          ]
+        )
+      ))
+
+    if comp.kind == CircuitComponentType.switchComp:
+      colChildren.add(SizedBox(height: 10.0))
+      colChildren.add(SwitchListTile(
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        title: Text(
+          if ar: "حالة المفتاح (مغلق / مفتوح)" else: "Switch Contact Closed",
+          style: TextStyle(color: Colors.white, fontSize: 12.5)
+        ),
+        value: comp.closed,
+        activeThumbColor: Color(0xFF4ADE80),
+        onChanged: (v: bool) -> widget.host.updateComponentVisual(copyComp(comp, closed: v))
+      ))
+
+    if compHasEditableValue(comp.kind):
+      colChildren.add(SizedBox(height: 10.0))
+      var valRow: List<Widget> = [
+        Text(
+          if ar: "القيمة ({unitStr})" else: "Value ({unitStr})",
+          style: TextStyle(
+            color: Color(0xFFCBD5E1),
+            fontSize: 12.0,
+            fontWeight: FontWeight.w600
+          )
+        ),
+        SizedBox(width: 10.0),
+        SizedBox(
+          width: 96.0,
+          height: 32.0,
+          child: TextField(
+            controller: _valueCtrl,
+            keyboardType: TextInputType.numberWithOptions(decimal: true),
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 12.5,
+              fontFamily: "JetBrainsMono"
+            ),
+            decoration: InputDecoration(
+              contentPadding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 6.0),
+              filled: true,
+              fillColor: Color(0xFF0D141C),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8.0),
+                borderSide: BorderSide(color: Color(0xFF334155))
+              )
+            ),
+            onSubmitted: (raw: String) -> :
+              parsed = double.tryParse(raw.trim())
+              if parsed != null and parsed > 0.0:
+                nextCap = if comp.caption.endsWith(unitStr): "" else: comp.caption
+                widget.host.updateComponentVisual(copyComp(comp, value: parsed, caption: nextCap))
+          )
+        ),
+        Spacer()
+      ]
+
+      if comp.kind == CircuitComponentType.resistor or comp.kind == CircuitComponentType.dcSource:
+        valRow.add(TextButton.icon(
+          onPressed: () -> :
+            hi = math.max<double>(comp.value * 3.0, 20.0)
+            lo = math.max<double>(0.5, comp.value * 0.25)
+            widget.host.runSweepNow(comp.id, from: lo, to: hi, steps: 20)
+            cb = widget.onSweepTriggered
+            if cb != null:
+              cb()
+          ,
+          icon: Icon(Icons.analytics_outlined, size: 15.0),
+          label: Text(if ar: "مسح" else: "Sweep", style: TextStyle(fontSize: 11.5))
+        ))
+
+      colChildren.add(Row(children: valRow))
+
+      colChildren.add(SliderTheme(
+        data: SliderTheme.of(context).copyWith(
+          trackHeight: 3.0,
+          thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7.0)
+        ),
+        child: Slider(
+          value: comp.value.clamp(rangeSpec.minV, rangeSpec.maxV).toDouble(),
+          min: rangeSpec.minV,
+          max: rangeSpec.maxV,
+          activeColor: compColor,
+          onChanged: (v: double) -> :
+            rounded = double.parse(v.toStringAsFixed(1))
+            _valueCtrl.text = _fmtInspectorNum(rounded)
+            nextCap = if comp.caption.endsWith(unitStr): "" else: comp.caption
+            widget.host.updateComponentVisual(copyComp(comp, value: rounded, caption: nextCap), pushUndo: false)
+        )
+      ))
+
+      var presetChips: List<Widget> = []
+      for q in rangeSpec.presets:
+        qVal = q
+        isMatch = (comp.value - qVal).abs() < 1e-4
+        presetChips.add(InkWell(
+          onTap: () -> :
+            _valueCtrl.text = _fmtInspectorNum(qVal)
+            nextCap = if comp.caption.endsWith(unitStr): "" else: comp.caption
+            widget.host.updateComponentVisual(copyComp(comp, value: qVal, caption: nextCap))
+          ,
+          borderRadius: BorderRadius.circular(6.0),
+          child: Container(
+            padding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 3.0),
+            decoration: BoxDecoration(
+              color: if isMatch: Color(0xFF0EA5E9) else: Color(0xFF1E293B),
+              borderRadius: BorderRadius.circular(6.0)
+            ),
+            child: Text(
+              "{_fmtInspectorNum(qVal)}{unitStr}",
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 10.5,
+                fontFamily: "JetBrainsMono"
+              )
+            )
+          )
+        ))
+      colChildren.add(Wrap(spacing: 6.0, runSpacing: 4.0, children: presetChips))
+
+    if comp.kind == CircuitComponentType.acSource:
+      colChildren.add(SizedBox(height: 8.0))
+      colChildren.add(Row(
+        children: [
+          Text(
+            if ar: "التردد: {comp.frequency.toStringAsFixed(1)} Hz" else: "Frequency: {comp.frequency.toStringAsFixed(1)} Hz",
+            style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 12.0)
+          ),
+          Expanded(
+            child: Slider(
+              value: comp.frequency.clamp(1.0, 60.0).toDouble(),
+              min: 1.0,
+              max: 60.0,
+              activeColor: Color(0xFF38BDF8),
+              onChanged: (f: double) -> widget.host.updateComponentVisual(
+                copyComp(comp, frequency: double.parse(f.toStringAsFixed(1))),
+                pushUndo: false
+              )
+            )
+          )
+        ]
+      ))
+
+    colChildren.add(SizedBox(height: 10.0))
+    var colorDots: List<Widget> = []
+    for hex in _inspectorPaletteHex():
+      h = hex
+      colorDots.add(GestureDetector(
+        onTap: () -> widget.host.updateComponentVisual(copyComp(comp, colorHex: h)),
+        child: Container(
+          margin: EdgeInsets.only(right: 5.0),
+          width: 18.0,
+          height: 18.0,
+          decoration: BoxDecoration(
+            color: _parseInspectorHex(h),
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: if comp.colorHex == h: Colors.white else: Colors.transparent,
+              width: 2.0
+            )
+          )
+        )
+      ))
+
+    var bottomRow: List<Widget> = [
+      SizedBox(
+        width: 115.0,
+        height: 30.0,
+        child: TextField(
+          controller: _labelCtrl,
+          style: TextStyle(color: Colors.white, fontSize: 11.5),
+          decoration: InputDecoration(
+            hintText: if ar: "تسمية مخصصة" else: "Custom label",
+            hintStyle: TextStyle(color: Color(0xFF64748B), fontSize: 11.0),
+            contentPadding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
+            filled: true,
+            fillColor: Color(0xFF0D141C),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(8.0),
+              borderSide: BorderSide(color: Color(0xFF334155))
+            )
+          ),
+          onSubmitted: (txt: String) -> widget.host.updateComponentVisual(copyComp(comp, caption: txt.trim()))
+        )
+      ),
+      SizedBox(width: 8.0),
+      Expanded(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(children: colorDots)
+        )
+      )
+    ]
+
+    if comp.kind != CircuitComponentType.ground and comp.kind != CircuitComponentType.wire:
+      bottomRow.add(Tooltip(
+        message: if ar: "عرض في راسم الإشارة" else: "Probe on Oscilloscope",
+        child: InkWell(
+          onTap: () -> widget.host.updateComponentVisual(copyComp(comp, probed: not comp.probed)),
+          borderRadius: BorderRadius.circular(6.0),
+          child: Container(
+            padding: EdgeInsets.symmetric(horizontal: 7.0, vertical: 4.0),
+            decoration: BoxDecoration(
+              color: if comp.probed: Color(0xFF0EA5E9) else: Color(0xFF1E293B),
+              borderRadius: BorderRadius.circular(6.0)
+            ),
+            child: Icon(
+              Icons.show_chart,
+              size: 14.0,
+              color: if comp.probed: Colors.white else: Color(0xFF94A3B8)
+            )
+          )
+        )
+      ))
+
+    colChildren.add(Row(children: bottomRow))
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Color(0xFF141E28),
+        borderRadius: BorderRadius.circular(14.0),
+        border: Border.all(color: Color(0xFF2A3E52))
+      ),
+      padding: EdgeInsets.all(12.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: colChildren
+      )
+    )
+
+class _TelemetryBadge extends StatelessWidget:
+  caption: String required
+  val: String required
+  color: Color required
+
+  @override
+  build(context: BuildContext) -> Widget:
+    return Container(
+      padding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 3.0),
+      decoration: BoxDecoration(
+        color: Color(0xFF0D141C),
+        borderRadius: BorderRadius.circular(6.0),
+        border: Border.all(color: color.withValues(alpha: 0.45))
+      ),
+      child: Text(
+        "{caption} = {val}",
+        style: TextStyle(
+          color: color,
+          fontSize: 11.0,
+          fontWeight: FontWeight.w700,
+          fontFamily: "JetBrainsMono"
+        )
+      )
+    )
+
+class _ActionIconBtn extends StatelessWidget:
+  icon: IconData required
+  tooltip: String required
+  onTap: VoidCallback required
+  color: Color = Color(0xFFE2E8F0)
+
+  @override
+  build(context: BuildContext) -> Widget:
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(6.0),
+        child: Container(
+          padding: EdgeInsets.all(5.0),
+          decoration: BoxDecoration(
+            color: Color(0xFF1E293B),
+            borderRadius: BorderRadius.circular(6.0)
+          ),
+          child: Icon(icon, size: 15.0, color: color)
+        )
+      )
+    )

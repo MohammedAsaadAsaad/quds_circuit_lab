@@ -1,0 +1,741 @@
+# منصة العمل الرئيسية لمختبر قدس للدارات الكهربائية (لوحة الدارة + الفاحص + محرر كود قدس + راسم الإشارة + إضافة QudsKernelHostView) — 100% قدس
+use dart:async
+use package:flutter/material.dart
+use package:quds_codepush_flutter/quds_codepush_flutter.dart
+use calculation_steps_widget
+use circuit_board_widget
+use circuit_kernel
+use circuit_kernel_flutter
+use circuit_model
+use circuit_presets
+use circuit_scope_widget
+use component_inspector_widget
+use quds_code_editor_pane
+
+_paletteComponents() -> List<CircuitComponentType>:
+  return [
+    CircuitComponentType.dcSource,
+    CircuitComponentType.acSource,
+    CircuitComponentType.resistor,
+    CircuitComponentType.capacitor,
+    CircuitComponentType.inductor,
+    CircuitComponentType.diode,
+    CircuitComponentType.led,
+    CircuitComponentType.switchComp,
+    CircuitComponentType.lamp,
+    CircuitComponentType.currentSource,
+    CircuitComponentType.ground
+  ]
+
+_iconForCompType(k: CircuitComponentType) -> IconData:
+  if k == CircuitComponentType.dcSource:
+    return Icons.battery_charging_full
+  if k == CircuitComponentType.acSource:
+    return Icons.waves
+  if k == CircuitComponentType.currentSource:
+    return Icons.arrow_circle_right_outlined
+  if k == CircuitComponentType.resistor:
+    return Icons.linear_scale
+  if k == CircuitComponentType.capacitor:
+    return Icons.pause
+  if k == CircuitComponentType.inductor:
+    return Icons.all_inclusive
+  if k == CircuitComponentType.diode:
+    return Icons.play_arrow
+  if k == CircuitComponentType.led:
+    return Icons.lightbulb_outline
+  if k == CircuitComponentType.switchComp:
+    return Icons.toggle_on_outlined
+  if k == CircuitComponentType.lamp:
+    return Icons.wb_sunny_outlined
+  if k == CircuitComponentType.ground:
+    return Icons.vertical_align_bottom
+  return Icons.timeline
+
+_parseWorkbenchHex(raw: String) -> Color:
+  clean = raw.trim().replaceFirst("#", "")
+  if clean.length == 6:
+    v = int.tryParse("FF{clean}", radix: 16)
+    if v != null:
+      return Color(v)
+  return Color(0xFF38BDF8)
+
+class QudsCircuitWorkbench extends StatefulWidget:
+  initialHost: QudsCircuitKernelHost? = null
+
+  @override
+  createState() -> State<QudsCircuitWorkbench> = _QudsCircuitWorkbenchState()
+
+class _QudsCircuitWorkbenchState extends State<QudsCircuitWorkbench> with SingleTickerProviderStateMixin:
+  var _host: QudsCircuitKernelHost? = null
+  var _ownsHost: bool = true
+  var _flutterKernel: QudsFlutterKernel? = null
+  var _tabController: TabController? = null
+
+  var _isArabic: bool = true
+  var _activeTool: CircuitBoardTool = CircuitBoardTool.select
+  var _placeType: CircuitComponentType? = null
+  var _mobileTab: int = 0
+
+  @override
+  initState() -> void:
+    super.initState()
+    initH = widget.initialHost
+    _ownsHost = initH == null
+    h = initH ?? QudsCircuitKernelHost()
+    _host = h
+    _flutterKernel = createCircuitFlutterKernel(h, isArabicGetter: () -> _isArabic)
+    _tabController = TabController(length: 4, vsync: this)
+    if h.document.components.isEmpty:
+      presets = circuitPresets()
+      unawaited(h.loadPreset(presets.first))
+
+  @override
+  dispose() -> void:
+    tc = _tabController
+    if tc != null:
+      tc.dispose()
+    h = _host
+    if _ownsHost and h != null:
+      h.dispose()
+    super.dispose()
+
+  _openPresetsSheet() -> void:
+    h = _host!
+    presets = circuitPresets()
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Color(0xFF141E28),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18.0))
+      ),
+      builder: (ctx: BuildContext) -> Directionality(
+        textDirection: if _isArabic: TextDirection.rtl else: TextDirection.ltr,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(16.0, 14.0, 16.0, 20.0),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.electric_bolt, color: Color(0xFF38BDF8), size: 20.0),
+                  SizedBox(width: 8.0),
+                  Text(
+                    if _isArabic: "دارات جاهزة (مكتوبة بلغة قدس)" else: "Built-In Quds Circuit Presets",
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 15.0,
+                      fontWeight: FontWeight.w700
+                    )
+                  )
+                ]
+              ),
+              SizedBox(height: 10.0),
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: presets.length,
+                  separatorBuilder: (c: BuildContext, i: int) -> SizedBox(height: 8.0),
+                  itemBuilder: (c: BuildContext, idx: int) -> :
+                    p = presets[idx]
+                    selected = p.id == h.activePresetId
+                    return InkWell(
+                      onTap: () -> :
+                        Navigator.of(ctx).pop()
+                        unawaited(h.loadPreset(p))
+                      ,
+                      borderRadius: BorderRadius.circular(12.0),
+                      child: Container(
+                        padding: EdgeInsets.all(12.0),
+                        decoration: BoxDecoration(
+                          color: if selected: Color(0xFF1B2E40) else: Color(0xFF0E1620),
+                          borderRadius: BorderRadius.circular(12.0),
+                          border: Border.all(
+                            color: if selected: Color(0xFF38BDF8) else: Color(0xFF22303E)
+                          )
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    if _isArabic: p.titleAr else: p.titleEn,
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700
+                                    )
+                                  ),
+                                  SizedBox(height: 2.0),
+                                  Text(
+                                    if _isArabic: p.subtitleAr else: p.subtitleEn,
+                                    style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5)
+                                  )
+                                ]
+                              )
+                            ),
+                            SizedBox(width: 8.0),
+                            Container(
+                              padding: EdgeInsets.symmetric(horizontal: 8.0, vertical: 4.0),
+                              decoration: BoxDecoration(
+                                color: Color(0xFF0F293A),
+                                borderRadius: BorderRadius.circular(6.0),
+                                border: Border.all(color: Color(0xFF38BDF8).withValues(alpha: 0.45))
+                              ),
+                              child: Text(
+                                p.badge,
+                                style: TextStyle(
+                                  color: Color(0xFF38BDF8),
+                                  fontSize: 10.0,
+                                  fontWeight: FontWeight.w700,
+                                  fontFamily: "JetBrainsMono"
+                                )
+                              )
+                            )
+                          ]
+                        )
+                      )
+                    )
+                )
+              )
+            ]
+          )
+        )
+      )
+    )
+
+  _buildPaletteItem(k: CircuitComponentType, compact: bool required) -> Widget:
+    active = _activeTool == CircuitBoardTool.place and _placeType == k
+    color = _parseWorkbenchHex(compDefaultColorHex(k))
+    titleTxt = compTitle(k, _isArabic)
+
+    chip = Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: 10.0,
+        vertical: if compact: 6.0 else: 8.0
+      ),
+      decoration: BoxDecoration(
+        color: if active: Color(0xFF193247) else: Color(0xFF141E28),
+        borderRadius: BorderRadius.circular(10.0),
+        border: Border.all(
+          color: if active: Color(0xFF38BDF8) else: Color(0xFF233242),
+          width: if active: 1.5 else: 1.0
+        )
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(_iconForCompType(k), size: 15.0, color: color),
+          SizedBox(width: 6.0),
+          Flexible(
+            child: Text(
+              titleTxt,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: Color(0xFFE2E8F0),
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600
+              )
+            )
+          )
+        ]
+      )
+    )
+
+    return Draggable<CircuitComponentType>(
+      data: k,
+      feedback: Material(
+        color: Colors.transparent,
+        child: Transform.scale(scale: 1.06, child: chip)
+      ),
+      childWhenDragging: Opacity(opacity: 0.45, child: chip),
+      child: InkWell(
+        onTap: () -> setState(() -> :
+          if active:
+            _activeTool = CircuitBoardTool.select
+            _placeType = null
+          else:
+            _activeTool = CircuitBoardTool.place
+            _placeType = k
+        ),
+        borderRadius: BorderRadius.circular(10.0),
+        child: chip
+      )
+    )
+
+  _buildToolControls(horizontal: bool required) -> Widget:
+    ar = _isArabic
+    h = _host!
+    var items: List<Widget> = [
+      _ToolPill(
+        icon: Icons.near_me_outlined,
+        caption: if ar: "تحديد / سحب" else: "Select",
+        active: _activeTool == CircuitBoardTool.select,
+        color: Color(0xFF38BDF8),
+        onTap: () -> setState(() -> :
+          _activeTool = CircuitBoardTool.select
+          _placeType = null
+        )
+      ),
+      _ToolPill(
+        icon: Icons.timeline,
+        caption: if ar: "رسم سلك" else: "Wire",
+        active: _activeTool == CircuitBoardTool.wire,
+        color: Color(0xFF2DD4BF),
+        onTap: () -> setState(() -> :
+          _activeTool = if _activeTool == CircuitBoardTool.wire: CircuitBoardTool.select else: CircuitBoardTool.wire
+          _placeType = null
+        )
+      )
+    ]
+    for k in _paletteComponents():
+      items.add(_buildPaletteItem(k, compact: horizontal))
+    items.add(_ToolPill(
+      icon: Icons.cleaning_services_outlined,
+      caption: if ar: "مسح الكل" else: "Clear",
+      active: false,
+      color: Color(0xFFFB7185),
+      onTap: h.clearBoardVisual
+    ))
+
+    if horizontal:
+      return SizedBox(
+        height: 44.0,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          padding: EdgeInsets.symmetric(horizontal: 10.0, vertical: 4.0),
+          itemCount: items.length,
+          separatorBuilder: (c: BuildContext, i: int) -> SizedBox(width: 6.0),
+          itemBuilder: (c: BuildContext, idx: int) -> items[idx]
+        )
+      )
+
+    return Container(
+      width: 170.0,
+      decoration: BoxDecoration(
+        color: Color(0xFF0E1620),
+        border: Border(right: BorderSide(color: Color(0xFF1F2E3E)))
+      ),
+      child: ListView.separated(
+        padding: EdgeInsets.all(10.0),
+        itemCount: items.length,
+        separatorBuilder: (c: BuildContext, i: int) -> SizedBox(height: 6.0),
+        itemBuilder: (c: BuildContext, idx: int) -> items[idx]
+      )
+    )
+
+  _buildScopePane() -> Widget:
+    h = _host!
+    probed = Set<String>()
+    for c in h.document.components:
+      if c.probed:
+        probed.add(c.id)
+    return SingleChildScrollView(
+      padding: EdgeInsets.all(10.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          CircuitScopeWidget(
+            transient: h.transientResult,
+            sweep: h.sweepResult,
+            title: if _isArabic: "راسم الإشارة الصفري النسخ (Zero-Copy Scope)" else: "Zero-Copy Native Oscilloscope",
+            isArabic: _isArabic,
+            height: 240.0,
+            probedIds: probed,
+            onRunTransient: h.runTransientNow
+          ),
+          SizedBox(height: 10.0),
+          Wrap(
+            spacing: 8.0,
+            runSpacing: 8.0,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: () -> h.runTransientNow(duration: 0.4, steps: 200),
+                icon: Icon(Icons.waves, size: 16.0),
+                label: Text(if _isArabic: "محاكاة زمنية 400ms" else: "Transient 400ms")
+              ),
+              FilledButton.tonalIcon(
+                onPressed: () -> :
+                  var target: CircuitComponent? = h.selectedComponent
+                  if target == null:
+                    for c in h.document.components:
+                      if c.kind == CircuitComponentType.resistor:
+                        target = c
+                        break
+                  if target != null:
+                    targetVal = target!
+                    h.runSweepNow(targetVal.id, from: 1.0, to: 20.0, steps: 20)
+                ,
+                icon: Icon(Icons.analytics_outlined, size: 16.0),
+                label: Text(if _isArabic: "مسح المقاومة (1..20Ω)" else: "Sweep R (1..20Ω)")
+              )
+            ]
+          )
+        ]
+      )
+    )
+
+  _buildPluginHostViewPane() -> Widget:
+    fk = _flutterKernel!
+    return Padding(
+      padding: EdgeInsets.all(8.0),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14.0),
+        child: QudsKernelHostView(
+          flutterKernel: fk,
+          source: circuitTelemetryDashboardQuds(),
+          entryFile: "telemetry_plugin.quds"
+        )
+      )
+    )
+
+  @override
+  build(context: BuildContext) -> Widget:
+    h = _host!
+    return ListenableBuilder(
+      listenable: h,
+      builder: (ctx: BuildContext, ch: Widget?) -> :
+        ar = _isArabic
+        isWide = MediaQuery.sizeOf(ctx).width >= 960.0
+
+        return Directionality(
+          textDirection: if ar: TextDirection.rtl else: TextDirection.ltr,
+          child: Scaffold(
+            backgroundColor: Color(0xFF0B1117),
+            appBar: AppBar(
+              backgroundColor: Color(0xFF101923),
+              surfaceTintColor: Colors.transparent,
+              elevation: 0.0,
+              titleSpacing: 12.0,
+              title: Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8.0),
+                    child: Image.asset(
+                      "assets/icons/app_icon.png",
+                      width: 28.0,
+                      height: 28.0,
+                      errorBuilder: (ec: BuildContext, err: Object, st: StackTrace?) -> Icon(
+                        Icons.electric_bolt,
+                        color: Color(0xFF38BDF8)
+                      )
+                    )
+                  ),
+                  SizedBox(width: 8.0),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          if ar: "مختبر قدس للدارات" else: "Quds Circuit Lab",
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700
+                          )
+                        ),
+                        Text(
+                          "Quds AOT + Kernel • {h.dcResult.totalCurrent.toStringAsFixed(2)}A • {h.dcResult.totalPower.toStringAsFixed(1)}W",
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Color(0xFF38BDF8),
+                            fontSize: 10.5,
+                            fontFamily: "JetBrainsMono"
+                          )
+                        )
+                      ]
+                    )
+                  )
+                ]
+              ),
+              actions: [
+                IconButton(
+                  tooltip: if ar: "الدارات الجاهزة" else: "Presets",
+                  icon: Icon(Icons.auto_awesome_mosaic_outlined, color: Color(0xFF38BDF8), size: 20.0),
+                  onPressed: _openPresetsSheet
+                ),
+                IconButton(
+                  tooltip: if h.simulationRunning: (if ar: "إيقاف الحركة" else: "Pause Flow") else: (if ar: "تشغيل الحركة" else: "Play Flow"),
+                  icon: Icon(
+                    if h.simulationRunning: Icons.pause_circle_outline else: Icons.play_circle_outline,
+                    color: if h.simulationRunning: Color(0xFF34D399) else: Color(0xFF94A3B8),
+                    size: 21.0
+                  ),
+                  onPressed: () -> h.setSimulationRunning(not h.simulationRunning)
+                ),
+                IconButton(
+                  tooltip: if h.electronFlow: (if ar: "التبديل للتيار الاصطلاحي" else: "Switch to Conventional") else: (if ar: "التبديل لتدفق الإلكترونات" else: "Switch to Electron Flow"),
+                  icon: Text(
+                    if h.electronFlow: "e⁻" else: "+→",
+                    style: TextStyle(
+                      color: Color(0xFFFBBF24),
+                      fontWeight: FontWeight.w800,
+                      fontSize: 12.5,
+                      fontFamily: "JetBrainsMono"
+                    )
+                  ),
+                  onPressed: () -> h.setElectronFlow(not h.electronFlow)
+                ),
+                IconButton(
+                  tooltip: if ar: "تراجع" else: "Undo",
+                  icon: Icon(
+                    Icons.undo,
+                    size: 19.0,
+                    color: if h.canUndo: Colors.white else: Color(0xFF475569)
+                  ),
+                  onPressed: if h.canUndo: h.undo else: null
+                ),
+                IconButton(
+                  tooltip: if ar: "إعادة" else: "Redo",
+                  icon: Icon(
+                    Icons.redo,
+                    size: 19.0,
+                    color: if h.canRedo: Colors.white else: Color(0xFF475569)
+                  ),
+                  onPressed: if h.canRedo: h.redo else: null
+                ),
+                TextButton(
+                  onPressed: () -> setState(() -> :
+                    _isArabic = not _isArabic
+                  ),
+                  child: Text(
+                    if ar: "EN" else: "ع",
+                    style: TextStyle(
+                      color: Color(0xFFCBD5E1),
+                      fontWeight: FontWeight.w700
+                    )
+                  )
+                )
+              ]
+            ),
+            body: if isWide: _buildWideBody() else: _buildCompactBody(),
+            bottomNavigationBar: if isWide: null else: NavigationBar(
+              height: 60.0,
+              backgroundColor: Color(0xFF101923),
+              indicatorColor: Color(0xFF1A3248),
+              selectedIndex: _mobileTab,
+              onDestinationSelected: (i: int) -> setState(() -> :
+                _mobileTab = i
+              ),
+              destinations: [
+                NavigationDestination(
+                  icon: Icon(Icons.grid_on_outlined),
+                  selectedIcon: Icon(Icons.grid_on, color: Color(0xFF38BDF8)),
+                  label: if ar: "الدارة" else: "Board"
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.code_outlined),
+                  selectedIcon: Icon(Icons.code, color: Color(0xFF38BDF8)),
+                  label: if ar: "كود قدس" else: "Quds Code"
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.show_chart_outlined),
+                  selectedIcon: Icon(Icons.show_chart, color: Color(0xFF38BDF8)),
+                  label: if ar: "الراسم" else: "Scope"
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.widgets_outlined),
+                  selectedIcon: Icon(Icons.widgets, color: Color(0xFF38BDF8)),
+                  label: if ar: "إضافة قدس" else: "Quds UI"
+                )
+              ]
+            )
+          )
+        )
+    )
+
+  _buildWideBody() -> Widget:
+    ar = _isArabic
+    h = _host!
+    tc = _tabController!
+    return Row(
+      children: [
+        _buildToolControls(horizontal: false),
+        Expanded(
+          flex: 6,
+          child: Padding(
+            padding: EdgeInsets.all(10.0),
+            child: Column(
+              children: [
+                Expanded(
+                  flex: 6,
+                  child: InteractiveCircuitBoard(
+                    host: h,
+                    isArabic: ar,
+                    activeTool: _activeTool,
+                    placeType: _placeType,
+                    onToolReset: () -> setState(() -> :
+                      _activeTool = CircuitBoardTool.select
+                      _placeType = null
+                    )
+                  )
+                ),
+                SizedBox(height: 10.0),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: 220.0),
+                  child: SingleChildScrollView(
+                    child: CalculationStepsWidget(
+                      dcResult: h.dcResult,
+                      isArabic: ar
+                    )
+                  )
+                )
+              ]
+            )
+          )
+        ),
+        Container(
+          width: 410.0,
+          decoration: BoxDecoration(
+            color: Color(0xFF0E1620),
+            border: Border(left: BorderSide(color: Color(0xFF1F2E3E)))
+          ),
+          child: Column(
+            children: [
+              TabBar(
+                controller: tc,
+                labelColor: Color(0xFF38BDF8),
+                unselectedLabelColor: Color(0xFF94A3B8),
+                indicatorColor: Color(0xFF38BDF8),
+                labelStyle: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                tabs: [
+                  Tab(text: if ar: "الخصائص" else: "Inspect"),
+                  Tab(text: if ar: "كود قدس" else: "Quds"),
+                  Tab(text: if ar: "الراسم" else: "Scope"),
+                  Tab(text: if ar: "إضافة" else: "Plugin")
+                ]
+              ),
+              Expanded(
+                child: TabBarView(
+                  controller: tc,
+                  children: [
+                    SingleChildScrollView(
+                      padding: EdgeInsets.all(10.0),
+                      child: ComponentInspectorWidget(
+                        host: h,
+                        isArabic: ar,
+                        onSweepTriggered: () -> tc.animateTo(2)
+                      )
+                    ),
+                    Padding(
+                      padding: EdgeInsets.all(8.0),
+                      child: CircuitCodeEditorPane(host: h, isArabic: ar)
+                    ),
+                    _buildScopePane(),
+                    _buildPluginHostViewPane()
+                  ]
+                )
+              )
+            ]
+          )
+        )
+      ]
+    )
+
+  _buildCompactBody() -> Widget:
+    ar = _isArabic
+    h = _host!
+    return IndexedStack(
+      index: _mobileTab,
+      children: [
+        Column(
+          children: [
+            _buildToolControls(horizontal: true),
+            Expanded(
+              child: ListView(
+                padding: EdgeInsets.fromLTRB(10.0, 4.0, 10.0, 14.0),
+                children: [
+                  InteractiveCircuitBoard(
+                    host: h,
+                    isArabic: ar,
+                    activeTool: _activeTool,
+                    placeType: _placeType,
+                    height: 330.0,
+                    onToolReset: () -> setState(() -> :
+                      _activeTool = CircuitBoardTool.select
+                      _placeType = null
+                    )
+                  ),
+                  SizedBox(height: 10.0),
+                  ComponentInspectorWidget(
+                    host: h,
+                    isArabic: ar,
+                    onSweepTriggered: () -> setState(() -> :
+                      _mobileTab = 2
+                    )
+                  ),
+                  SizedBox(height: 10.0),
+                  CalculationStepsWidget(dcResult: h.dcResult, isArabic: ar)
+                ]
+              )
+            )
+          ]
+        ),
+        Padding(
+          padding: EdgeInsets.all(10.0),
+          child: CircuitCodeEditorPane(
+            host: h,
+            isArabic: ar,
+            onRunCompleted: () -> :
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                duration: Duration(seconds: 2),
+                content: Text(if ar: "تم تفسير كود قدس وتحديث الدارة والمحاكاة بنجاح!" else: "Quds script executed — schematic & simulation updated!")
+              ))
+          )
+        ),
+        _buildScopePane(),
+        _buildPluginHostViewPane()
+      ]
+    )
+
+class _ToolPill extends StatelessWidget:
+  icon: IconData required
+  caption: String required
+  active: bool required
+  color: Color required
+  onTap: VoidCallback required
+
+  @override
+  build(context: BuildContext) -> Widget:
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10.0),
+      child: Container(
+        padding: EdgeInsets.symmetric(horizontal: 10.0, vertical: 7.0),
+        decoration: BoxDecoration(
+          color: if active: Color(0xFF193247) else: Color(0xFF141E28),
+          borderRadius: BorderRadius.circular(10.0),
+          border: Border.all(
+            color: if active: color else: Color(0xFF233242),
+            width: if active: 1.5 else: 1.0
+          )
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15.0, color: color),
+            SizedBox(width: 6.0),
+            Flexible(
+              child: Text(
+                caption,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: if active: Colors.white else: Color(0xFFE2E8F0),
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600
+                )
+              )
+            )
+          ]
+        )
+      )
+    )
